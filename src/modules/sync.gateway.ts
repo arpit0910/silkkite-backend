@@ -10,6 +10,7 @@ import {
 } from '@nestjs/websockets';
 import type { Server, Socket } from 'socket.io';
 import { verifyOidcAccessToken } from '../auth/oidc.js';
+import { getAllowedCorsOrigins } from '../auth/security-config.js';
 import { type AuthSessionUser, verifySessionToken } from '../auth/session.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 
@@ -34,7 +35,18 @@ interface PresenceEntry {
 @WebSocketGateway({
   namespace: '/sync',
   cors: {
-    origin: true,
+    origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      const allowed = getAllowedCorsOrigins();
+      if (allowed === true) {
+        callback(null, true);
+        return;
+      }
+      if (allowed === false || !origin) {
+        callback(null, !origin && process.env.NODE_ENV !== 'production');
+        return;
+      }
+      callback(null, allowed.includes(origin));
+    },
     credentials: true,
   },
 })
@@ -75,9 +87,9 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (rawToken) {
       user =
         process.env.AUTH_MODE === 'oidc'
-          ? await verifyOidcAccessToken(rawToken)
+          ? (await verifyOidcAccessToken(rawToken)) ?? verifySessionToken(rawToken)
           : verifySessionToken(rawToken);
-    } else if (process.env.AUTH_MODE !== 'oidc') {
+    } else if (process.env.NODE_ENV !== 'production' && process.env.AUTH_MODE !== 'oidc') {
       user = {
         userId: 'user-local-owner',
         email: 'owner@postpecker.local',
@@ -142,8 +154,10 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     const user = client.data.authUser;
     const wsId = payload?.workspaceId ?? client.data.workspaceId;
     if (!user || !wsId) return { ok: false };
-    client.data.workspaceId = wsId;
-    const map = this.presenceByWorkspace.get(wsId) ?? new Map<string, PresenceEntry>();
+    const ws = this.store.getWorkspaceForOrg(wsId, user.organisationId);
+    if (!ws) return { ok: false, code: 'FORBIDDEN' };
+    client.data.workspaceId = ws.id;
+    const map = this.presenceByWorkspace.get(ws.id) ?? new Map<string, PresenceEntry>();
     map.set(client.id, {
       socketId: client.id,
       userId: user.userId,
@@ -152,8 +166,8 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       requestId: payload?.requestId ?? null,
       updatedAt: new Date().toISOString(),
     });
-    this.presenceByWorkspace.set(wsId, map);
-    this.broadcastPresence(wsId);
+    this.presenceByWorkspace.set(ws.id, map);
+    this.broadcastPresence(ws.id);
     return { ok: true };
   }
 
@@ -163,7 +177,12 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: AuthedSocket,
     @MessageBody() payload: { token?: string },
   ) {
-    if (!payload?.token) return { ok: false };
+    const user = client.data.authUser;
+    if (!user || !payload?.token) return { ok: false };
+    const existing = this.tunnelSocketsByToken.get(payload.token);
+    if (existing && existing.id !== client.id && existing.data.authUser?.organisationId !== user.organisationId) {
+      return { ok: false, code: 'FORBIDDEN' };
+    }
     client.data.tunnelToken = payload.token;
     this.tunnelSocketsByToken.set(payload.token, client);
     return { ok: true };

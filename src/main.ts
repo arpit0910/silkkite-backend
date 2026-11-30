@@ -5,10 +5,13 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { AppModule } from './app.module.js';
+import { getAllowedCorsOrigins, isProductionEnv, validateProductionSecurityConfig } from './auth/security-config.js';
+import { createRateLimiter } from './common/rate-limit.js';
 
 async function bootstrap() {
   dns.setDefaultResultOrder('ipv4first');
-  if (process.env.NODE_ENV !== 'production') {
+  validateProductionSecurityConfig();
+  if (!isProductionEnv()) {
     if (!process.env.ALLOW_LOCALHOST_EXECUTION) {
       process.env.ALLOW_LOCALHOST_EXECUTION = 'true';
     }
@@ -20,6 +23,7 @@ async function bootstrap() {
   app.enableShutdownHooks();
   const httpAdapter = app.getHttpAdapter().getInstance() as express.Express;
   httpAdapter.disable('x-powered-by');
+  httpAdapter.set('trust proxy', 1);
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
   app.setGlobalPrefix('api/v1');
@@ -30,31 +34,42 @@ async function bootstrap() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (isProductionEnv()) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     next();
   });
 
-  const configuredOrigins = process.env.CORS_ALLOWED_ORIGINS
-    ? process.env.CORS_ALLOWED_ORIGINS.split(',')
-        .map((o) => o.trim())
-        .filter(Boolean)
-    : null;
+  const authRateLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    keyPrefix: 'auth',
+  });
+  const publicEndpointLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 120,
+    keyPrefix: 'public',
+  });
+  app.use('/api/v1/auth', authRateLimiter);
+  app.use('/api/v1/webhooks', publicEndpointLimiter);
+  app.use('/api/v1/mock', publicEndpointLimiter);
 
   app.enableCors({
-    origin: configuredOrigins ?? (process.env.NODE_ENV === 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : true),
+    origin: getAllowedCorsOrigins(),
     credentials: true,
   });
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('Postpecker Control Plane API')
-    .setDescription('Self-hosted API development and testing platform REST API')
-    .setVersion('0.1.0')
-    .addBearerAuth()
-    .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document);
+  if (!isProductionEnv() || process.env.ENABLE_SWAGGER === 'true') {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('Postpecker Control Plane API')
+      .setDescription('Self-hosted API development and testing platform REST API')
+      .setVersion('0.1.0')
+      .addBearerAuth()
+      .build();
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = Number(process.env.PORT ?? 4000);
   await app.listen(port);

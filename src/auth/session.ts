@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Role } from '../contracts/index.js';
+import { DEV_DEFAULT_JWT_SECRET, isProductionEnv } from './security-config.js';
 
 export interface AuthSessionUser {
   userId: string;
@@ -64,10 +65,14 @@ export function hasMinimumRole(actual: Role, required: Role): boolean {
 }
 
 export function getJwtSecret(): string {
-  return (
-    process.env.JWT_SIGNING_SECRET ||
-    'dev_only_local_jwt_secret_minimum_32_chars_long'
-  );
+  const configured = process.env.JWT_SIGNING_SECRET?.trim();
+  if (isProductionEnv()) {
+    if (!configured || configured.length < 32 || configured === DEV_DEFAULT_JWT_SECRET) {
+      throw new Error('JWT_SIGNING_SECRET must be configured with a strong secret in production');
+    }
+    return configured;
+  }
+  return configured || DEV_DEFAULT_JWT_SECRET;
 }
 
 export function signSessionToken(payload: AuthSessionUser): string {

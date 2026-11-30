@@ -78,6 +78,15 @@ interface RawHopResponse {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+function roundMs(value: number): number {
+  return Math.round(Math.max(0, value) * 100) / 100;
+}
+
+function sumNullableMs(a: number | null, b: number | null): number | null {
+  if (a === null && b === null) return null;
+  return roundMs((a ?? 0) + (b ?? 0));
+}
+
 export function classifyTransportError(err: unknown, secretValues: Iterable<string>): ExecutionError {
   if (err && typeof err === 'object' && 'category' in err && 'code' in err && 'message' in err) {
     const typed = err as ExecutionError;
@@ -116,8 +125,8 @@ function shouldUseNodeHttp(
   headers: Array<{ key: string; value: string }>,
   settings: ExecutionContext['request']['settings'],
 ): boolean {
-  if (settings.engine === 'node-http') return true;
   if (settings.engine === 'undici') return false;
+  if (settings.engine === 'node-http' || settings.engine === 'auto' || !settings.engine) return true;
   if (settings.preserveHeaderOrder) return true;
   const seen = new Set<string>();
   for (const h of headers) {
@@ -138,6 +147,9 @@ async function dispatchWithNodeHttp(
   clientCert?: ClientCertificateConfig,
 ): Promise<RawHopResponse> {
   const start = performance.now();
+  let lookupAt: number | null = null;
+  let connectAt: number | null = null;
+  let tlsAt: number | null = null;
   let dnsMs: number | null = null;
   let connectMs: number | null = null;
   let tlsMs: number | null = null;
@@ -186,7 +198,8 @@ async function dispatchWithNodeHttp(
 
     const transport = isHttps ? https : http;
     const req = transport.request(reqOptions, (res) => {
-      ttfbMs = Math.max(0, performance.now() - start);
+      const requestSentAt = tlsAt ?? connectAt ?? lookupAt ?? start;
+      ttfbMs = roundMs(performance.now() - requestSentAt);
       const downloadStart = performance.now();
       const chunks: Buffer[] = [];
       let totalBytes = 0;
@@ -226,7 +239,7 @@ async function dispatchWithNodeHttp(
           connectMs,
           tlsMs,
           ttfbMs,
-          downloadMs: Math.max(0, performance.now() - downloadStart),
+          downloadMs: roundMs(performance.now() - downloadStart),
         });
       };
 
@@ -240,17 +253,30 @@ async function dispatchWithNodeHttp(
       });
     });
 
+    let attachedSocket: import('node:net').Socket | null = null;
+    let onLookup: (() => void) | null = null;
+    let onConnect: (() => void) | null = null;
+    let onSecureConnect: (() => void) | null = null;
+
     req.on('socket', (socket) => {
+      if (!socket.connecting) return;
+      attachedSocket = socket;
       const socketStart = performance.now();
-      socket.on('lookup', () => {
-        dnsMs = Math.max(0, performance.now() - socketStart);
-      });
-      socket.on('connect', () => {
-        connectMs = Math.max(0, performance.now() - socketStart);
-      });
-      socket.on('secureConnect', () => {
-        tlsMs = Math.max(0, performance.now() - socketStart);
-      });
+      onLookup = () => {
+        lookupAt = performance.now();
+        dnsMs = roundMs(lookupAt - socketStart);
+      };
+      onConnect = () => {
+        connectAt = performance.now();
+        connectMs = roundMs(connectAt - (lookupAt ?? socketStart));
+      };
+      onSecureConnect = () => {
+        tlsAt = performance.now();
+        tlsMs = roundMs(tlsAt - (connectAt ?? lookupAt ?? socketStart));
+      };
+      socket.once('lookup', onLookup);
+      socket.once('connect', onConnect);
+      socket.once('secureConnect', onSecureConnect);
     });
 
     const onAbort = () => {
@@ -259,7 +285,14 @@ async function dispatchWithNodeHttp(
       req.destroy(abortErr);
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+      if (attachedSocket) {
+        if (onLookup) attachedSocket.off('lookup', onLookup);
+        if (onConnect) attachedSocket.off('connect', onConnect);
+        if (onSecureConnect) attachedSocket.off('secureConnect', onSecureConnect);
+      }
+    };
 
     req.on('timeout', () => {
       const err = new Error(`Request timed out after ${settings.timeoutMs}ms`) as NodeJS.ErrnoException;
@@ -312,7 +345,7 @@ async function dispatchWithUndici(
       signal,
     });
 
-    const ttfbMs = Math.max(0, performance.now() - start);
+    const ttfbMs = roundMs(performance.now() - start);
     const downloadStart = performance.now();
 
     const parsedHeaders: ResponseHeader[] = [];
@@ -354,7 +387,7 @@ async function dispatchWithUndici(
       connectMs: null,
       tlsMs: null,
       ttfbMs,
-      downloadMs: Math.max(0, performance.now() - downloadStart),
+      downloadMs: roundMs(performance.now() - downloadStart),
     };
   } finally {
     await dispatcher.close();
@@ -442,6 +475,11 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
       const initialOrigin = currentUrl.origin;
       let hops = 0;
       let hopResponse: RawHopResponse | null = null;
+      let accDnsMs: number | null = null;
+      let accConnectMs: number | null = null;
+      let accTlsMs: number | null = null;
+      let accTtfbMs: number | null = null;
+      let accDownloadMs: number | null = null;
 
       while (true) {
         if (allowUrlHost) {
@@ -479,6 +517,12 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
               request.settings,
               context.signal,
             );
+
+        accDnsMs = sumNullableMs(accDnsMs, hopResponse.dnsMs);
+        accConnectMs = sumNullableMs(accConnectMs, hopResponse.connectMs);
+        accTlsMs = sumNullableMs(accTlsMs, hopResponse.tlsMs);
+        accTtfbMs = sumNullableMs(accTtfbMs, hopResponse.ttfbMs);
+        accDownloadMs = sumNullableMs(accDownloadMs, hopResponse.downloadMs);
 
         if (request.settings.storeCookies) {
           const setCookies = hopResponse.headers
@@ -550,12 +594,12 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
         byteCount: hopResponse.body.length,
         truncated: hopResponse.truncated,
         timings: {
-          totalMs: Math.max(0, performance.now() - overallStart),
-          dnsMs: hopResponse.dnsMs,
-          connectMs: hopResponse.connectMs,
-          tlsMs: hopResponse.tlsMs,
-          ttfbMs: hopResponse.ttfbMs,
-          downloadMs: hopResponse.downloadMs,
+          totalMs: roundMs(performance.now() - overallStart),
+          dnsMs: accDnsMs,
+          connectMs: accConnectMs,
+          tlsMs: accTlsMs,
+          ttfbMs: accTtfbMs,
+          downloadMs: accDownloadMs,
         },
         assertions: [],
         consoleOutput: [],

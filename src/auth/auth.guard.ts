@@ -55,7 +55,11 @@ export class AuthRbacGuard implements CanActivate {
           message: 'Bearer session token is invalid or expired',
         });
       }
-    } else if (process.env.AUTH_MODE !== 'oidc' && req.headers['x-dev-user'] === undefined) {
+    } else if (
+      process.env.NODE_ENV !== 'production' &&
+      process.env.AUTH_MODE !== 'oidc' &&
+      req.headers['x-dev-user'] === undefined
+    ) {
       user = {
         userId: 'user-local-owner',
         email: 'owner@postpecker.local',

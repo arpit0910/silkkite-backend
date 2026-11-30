@@ -204,6 +204,12 @@ export class IdentityController {
   @Public()
   @Post('auth/register')
   register(@Body() rawBody: unknown) {
+    if (process.env.ALLOW_PUBLIC_REGISTRATION === 'false') {
+      throw new ForbiddenException({
+        code: 'REGISTRATION_DISABLED',
+        message: 'Public registration is disabled. Contact an administrator for an invite.',
+      });
+    }
     const input = RegisterSchema.parse(rawBody);
     const normalizedEmail = input.email.toLowerCase();
     if (this.store.sqlite.findUserByEmail(normalizedEmail)) {

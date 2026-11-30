@@ -1611,7 +1611,11 @@ export class ExecutionAndSyncController {
 
   @Delete('tunnels/:id')
   @RequireRole('EDITOR')
-  deleteTunnel(@Param('id') id: string) {
+  deleteTunnel(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const existing = this.activeTunnels.get(id);
+    if (!existing) return { deleted: false };
+    const ws = this.store.getWorkspaceForOrg(existing.workspaceId, req.authUser.organisationId);
+    if (!ws) throw new NotFoundException({ code: 'TUNNEL_NOT_FOUND', message: 'Tunnel not found' });
     return { deleted: this.activeTunnels.delete(id) };
   }
 
