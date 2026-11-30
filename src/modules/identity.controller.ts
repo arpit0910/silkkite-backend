@@ -1,0 +1,1104 @@
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  ForbiddenException,
+  Get,
+  Headers,
+  Inject,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Req,
+  Res,
+  UnauthorizedException,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { createHash, randomBytes } from 'node:crypto';
+import { RoleSchema, type Role } from '../contracts/index.js';
+import { z } from 'zod';
+import { Public, RequireRole, type AuthedRequest } from '../auth/auth.guard.js';
+import { hashPassword, verifyPassword } from '../auth/password.js';
+import { newId, signSessionToken } from '../auth/session.js';
+import {
+  buildAuthorizationUrl,
+  exchangeAuthorizationCode,
+  exchangeClientCredentials,
+  generatePkcePair,
+  refreshOAuth2Token,
+} from '../engines/auth-engine/oauth2.js';
+import { ControlPlaneStore } from '../storage/control-plane-store.js';
+import { verifySamlAssertionCertAndSig } from '../engines/p9-enterprise/index.js';
+
+const DevLoginSchema = z.object({
+  email: z.string().email(),
+  displayName: z.string().min(1).max(120).optional(),
+  organisationId: z.string().min(1).optional(),
+  organisationName: z.string().min(1).max(120).optional(),
+  role: RoleSchema.default('OWNER'),
+});
+
+const RegisterSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(6).max(128),
+  displayName: z.string().min(1).max(120).optional(),
+  teamName: z.string().min(1).max(120).optional(),
+});
+
+const PasswordLoginSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
+  organisationId: z.string().min(1).optional(),
+});
+
+const ForgotPasswordSchema = z.object({
+  email: z.string().email(),
+});
+
+const ResetPasswordSchema = z.object({
+  token: z.string().min(1),
+  newPassword: z.string().min(6).max(128),
+});
+
+const SwitchOrgSchema = z.object({
+  organisationId: z.string().min(1),
+});
+
+const CreateOrgSchema = z.object({
+  name: z.string().min(1).max(120),
+});
+
+const AddMemberSchema = z.object({
+  email: z.string().email(),
+  displayName: z.string().min(1).max(120),
+  role: RoleSchema,
+});
+
+const CreateInviteSchema = z.object({
+  email: z.string().email(),
+  role: RoleSchema.default('EDITOR'),
+});
+
+const AcceptInviteSchema = z.object({
+  token: z.string().min(1),
+});
+
+const OAuth2PkceStartSchema = z.object({
+  authorizationUrl: z.string().url(),
+  clientId: z.string().min(1),
+  redirectUri: z.string().url(),
+  scope: z.string().optional(),
+});
+
+const OAuth2PkceExchangeSchema = z.object({
+  tokenUrl: z.string().url(),
+  clientId: z.string().min(1),
+  clientSecret: z.string().optional(),
+  code: z.string().min(1),
+  redirectUri: z.string().url(),
+  state: z.string().min(1),
+});
+
+const OAuth2ClientCredsSchema = z.object({
+  tokenUrl: z.string().url(),
+  clientId: z.string().min(1),
+  clientSecret: z.string().min(1),
+  scope: z.string().optional(),
+});
+
+const OAuth2RefreshSchema = z.object({
+  tokenUrl: z.string().url(),
+  clientId: z.string().min(1),
+  clientSecret: z.string().optional(),
+  refreshToken: z.string().min(1),
+  scope: z.string().optional(),
+});
+
+@Controller()
+export class IdentityController {
+  private readonly pkceStates = new Map<string, { codeVerifier: string; expiresAt: number }>();
+
+  constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore) {}
+
+  @Public()
+  @Get('health/live')
+  live() {
+    return { status: 'ok', service: 'postpecker-backend', timestamp: new Date().toISOString() };
+  }
+
+  @Public()
+  @Get('health/ready')
+  ready() {
+    const workspaces = this.store.sqlite.listWorkspaces();
+    return { status: 'ready', storage: 'sqlite', workspaceCount: workspaces.length };
+  }
+
+  @Public()
+  @Post('auth/dev-login')
+  devLogin(@Body() rawBody: unknown) {
+    if (process.env.AUTH_MODE === 'oidc' || process.env.NODE_ENV === 'production') {
+      throw new ForbiddenException({
+        code: 'DEV_LOGIN_DISABLED',
+        message: 'Dev login is disabled when AUTH_MODE=oidc or NODE_ENV=production',
+      });
+    }
+    const input = DevLoginSchema.parse(rawBody);
+    const orgId = input.organisationId ?? 'org-default';
+    const userId = `user-${Buffer.from(input.email).toString('hex').slice(0, 12)}`;
+    const displayName = input.displayName ?? input.email.split('@')[0] ?? 'User';
+
+    if (!this.store.organisations.has(orgId)) {
+      this.store.ensureOrg(
+        {
+          id: orgId,
+          name: input.organisationName ?? `Org ${orgId}`,
+          slug: orgId,
+          createdAt: new Date().toISOString(),
+        },
+        { userId, email: input.email, displayName, role: input.role },
+      );
+      this.store.sqlite.upsertWorkspace({
+        id: `ws-${orgId}`,
+        organisationId: orgId,
+        projectId: `proj-${orgId}`,
+        name: `${input.organisationName ?? orgId} Workspace`,
+        visibility: 'team',
+        defaultAuth: { type: 'none' },
+        version: 1,
+      });
+    } else {
+      const list = this.store.members.get(orgId) ?? [];
+      if (!list.some((m) => m.userId === userId)) {
+        list.push({
+          id: newId('mem'),
+          organisationId: orgId,
+          userId,
+          email: input.email,
+          displayName,
+          role: input.role,
+          createdAt: new Date().toISOString(),
+        });
+        this.store.members.set(orgId, list);
+      }
+    }
+
+    const effectiveRole = this.store.getMemberRole(orgId, userId) ?? input.role;
+    const token = signSessionToken({
+      userId,
+      email: input.email,
+      displayName,
+      organisationId: orgId,
+      role: effectiveRole,
+    });
+
+    return {
+      accessToken: token,
+      user: { userId, email: input.email, displayName, organisationId: orgId, role: effectiveRole },
+    };
+  }
+
+  @Public()
+  @Post('auth/register')
+  register(@Body() rawBody: unknown) {
+    const input = RegisterSchema.parse(rawBody);
+    const normalizedEmail = input.email.toLowerCase();
+    if (this.store.sqlite.findUserByEmail(normalizedEmail)) {
+      throw new ConflictException({ code: 'EMAIL_EXISTS', message: 'An account with this email already exists' });
+    }
+    const userId = newId('usr');
+    const displayName = input.displayName?.trim() || normalizedEmail.split('@')[0] || 'User';
+    const createdAt = new Date().toISOString();
+    this.store.sqlite.createUser({
+      id: userId,
+      email: normalizedEmail,
+      displayName,
+      passwordHash: hashPassword(input.password),
+      createdAt,
+    });
+
+    const orgId = newId('org');
+    const teamName = input.teamName?.trim() || `${displayName}'s Team`;
+    this.store.ensureOrg(
+      {
+        id: orgId,
+        name: teamName,
+        slug: teamName.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        createdAt,
+      },
+      { userId, email: normalizedEmail, displayName, role: 'OWNER' },
+    );
+    this.store.sqlite.upsertWorkspace({
+      id: newId('ws'),
+      organisationId: orgId,
+      projectId: newId('proj'),
+      name: 'My Workspace',
+      visibility: 'team',
+      defaultAuth: { type: 'none' },
+      version: 1,
+    });
+
+    const accessToken = signSessionToken({
+      userId,
+      email: normalizedEmail,
+      displayName,
+      organisationId: orgId,
+      role: 'OWNER',
+    });
+
+    return {
+      accessToken,
+      user: { userId, email: normalizedEmail, displayName, organisationId: orgId, role: 'OWNER' },
+    };
+  }
+
+  @Public()
+  @Post('auth/login')
+  loginWithPassword(@Body() rawBody: unknown) {
+    const input = PasswordLoginSchema.parse(rawBody);
+    const user = this.store.sqlite.findUserByEmail(input.email);
+    if (!user || !verifyPassword(input.password, user.passwordHash)) {
+      throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+    }
+
+    const userOrgs = this.findUserMemberships(user.id, user.email);
+    let target = input.organisationId
+      ? userOrgs.find((m) => m.organisationId === input.organisationId)
+      : userOrgs[0];
+
+    if (!target) {
+      const orgId = newId('org');
+      const teamName = `${user.displayName}'s Team`;
+      this.store.ensureOrg(
+        { id: orgId, name: teamName, slug: orgId, createdAt: new Date().toISOString() },
+        { userId: user.id, email: user.email, displayName: user.displayName, role: 'OWNER' },
+      );
+      this.store.sqlite.upsertWorkspace({
+        id: newId('ws'),
+        organisationId: orgId,
+        projectId: newId('proj'),
+        name: 'My Workspace',
+        visibility: 'team',
+        defaultAuth: { type: 'none' },
+        version: 1,
+      });
+      target = { organisationId: orgId, role: 'OWNER' };
+    }
+
+    const accessToken = signSessionToken({
+      userId: user.id,
+      email: user.email,
+      displayName: user.displayName,
+      organisationId: target.organisationId,
+      role: target.role,
+    });
+
+    return {
+      accessToken,
+      user: {
+        userId: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        organisationId: target.organisationId,
+        role: target.role,
+      },
+    };
+  }
+
+  @Public()
+  @Post('auth/forgot-password')
+  forgotPassword(@Body() rawBody: unknown) {
+    const input = ForgotPasswordSchema.parse(rawBody);
+    const normalizedEmail = input.email.toLowerCase();
+    const user = this.store.sqlite.findUserByEmail(normalizedEmail);
+    const exposeToken = process.env.NODE_ENV !== 'production' || process.env.POSTPECKER_EXPOSE_RESET_TOKEN === 'true';
+
+    if (!user) {
+      return {
+        ok: true,
+        message: 'If an account exists for that email, a password reset token has been generated.',
+      };
+    }
+
+    const rawToken = randomBytes(24).toString('base64url');
+    const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+
+    this.store.sqlite.createPasswordReset({
+      id: newId('pwr'),
+      userId: user.id,
+      email: user.email,
+      tokenHash,
+      expiresAt,
+      createdAt: now.toISOString(),
+    });
+
+    console.info(`[auth] Password reset requested for ${user.email}`);
+
+    return {
+      ok: true,
+      message: 'If an account exists for that email, a password reset token has been generated.',
+      ...(exposeToken ? { resetToken: rawToken, expiresAt } : {}),
+    };
+  }
+
+  @Public()
+  @Post('auth/reset-password')
+  resetPassword(@Body() rawBody: unknown) {
+    const input = ResetPasswordSchema.parse(rawBody);
+    const tokenHash = createHash('sha256').update(input.token.trim()).digest('hex');
+    const nowIso = new Date().toISOString();
+    const resetRecord = this.store.sqlite.findValidPasswordResetByTokenHash(tokenHash, nowIso);
+
+    if (!resetRecord) {
+      throw new BadRequestException({
+        code: 'INVALID_RESET_TOKEN',
+        message: 'Invalid or expired password reset token',
+      });
+    }
+
+    this.store.sqlite.updateUserPassword(resetRecord.userId, hashPassword(input.newPassword));
+    this.store.sqlite.markPasswordResetUsed(resetRecord.id, nowIso);
+
+    return {
+      ok: true,
+      message: 'Password has been reset. You can now sign in with your new password.',
+    };
+  }
+
+  @Post('auth/switch-org')
+  switchOrganisation(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const input = SwitchOrgSchema.parse(rawBody);
+    const org = this.store.organisations.get(input.organisationId);
+    if (!org) throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Team not found' });
+    const members = this.store.members.get(input.organisationId) ?? [];
+    const membership = members.find(
+      (m) => m.userId === req.authUser.userId || m.email.toLowerCase() === req.authUser.email.toLowerCase(),
+    );
+    if (!membership) {
+      throw new ForbiddenException({ code: 'NOT_A_MEMBER', message: 'You are not a member of this team' });
+    }
+    const accessToken = signSessionToken({
+      userId: req.authUser.userId,
+      email: req.authUser.email,
+      displayName: req.authUser.displayName,
+      organisationId: org.id,
+      role: membership.role,
+    });
+    return {
+      accessToken,
+      user: {
+        userId: req.authUser.userId,
+        email: req.authUser.email,
+        displayName: req.authUser.displayName,
+        organisationId: org.id,
+        role: membership.role,
+      },
+    };
+  }
+
+  @Get('me')
+  me(@Req() req: AuthedRequest) {
+    return {
+      user: req.authUser,
+      organisation: this.store.organisations.get(req.authUser.organisationId) ?? null,
+    };
+  }
+
+  @Get('organisations')
+  listOrganisations(@Req() req: AuthedRequest) {
+    const memberships = this.findUserMemberships(req.authUser.userId, req.authUser.email);
+    const items = memberships
+      .map((m) => this.store.organisations.get(m.organisationId))
+      .filter((o): o is NonNullable<typeof o> => Boolean(o));
+    if (items.length === 0) {
+      const current = this.store.organisations.get(req.authUser.organisationId);
+      if (current) items.push(current);
+    }
+    return { items };
+  }
+
+  @Post('organisations')
+  createOrganisation(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const input = CreateOrgSchema.parse(rawBody);
+    const id = newId('org');
+    const org = {
+      id,
+      name: input.name,
+      slug: input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      createdAt: new Date().toISOString(),
+    };
+    this.store.ensureOrg(org, {
+      userId: req.authUser.userId,
+      email: req.authUser.email,
+      displayName: req.authUser.displayName,
+      role: 'OWNER',
+    });
+    const workspace = this.store.sqlite.upsertWorkspace({
+      id: newId('ws'),
+      organisationId: id,
+      projectId: newId('proj'),
+      name: `${input.name} Workspace`,
+      visibility: 'team',
+      defaultAuth: { type: 'none' },
+      version: 1,
+    });
+    this.store.recordAudit({
+      organisationId: id,
+      actorId: req.authUser.userId,
+      action: 'organisation.created',
+      resourceType: 'organisation',
+      resourceId: id,
+      metadata: { name: org.name },
+    });
+    const accessToken = signSessionToken({
+      userId: req.authUser.userId,
+      email: req.authUser.email,
+      displayName: req.authUser.displayName,
+      organisationId: id,
+      role: 'OWNER',
+    });
+    return { ...org, workspace, accessToken };
+  }
+
+  @Get('organisations/:id/invitations')
+  @RequireRole('ADMIN')
+  listInvitations(@Req() req: AuthedRequest, @Param('id') id: string) {
+    if (id !== req.authUser.organisationId) {
+      throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot access invitations for another team' });
+    }
+    return { items: this.store.sqlite.listInvitations(id) };
+  }
+
+  @Post('organisations/:id/invitations')
+  @RequireRole('ADMIN')
+  createInvitation(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
+    if (id !== req.authUser.organisationId) {
+      throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot invite to another team' });
+    }
+    const input = CreateInviteSchema.parse(rawBody);
+    const inv = {
+      id: newId('inv'),
+      organisationId: id,
+      email: input.email.toLowerCase(),
+      role: input.role,
+      token: `pp_inv_${randomBytes(12).toString('hex')}`,
+      invitedBy: req.authUser.email,
+      createdAt: new Date().toISOString(),
+    };
+    this.store.sqlite.createInvitation(inv);
+    this.store.recordAudit({
+      organisationId: id,
+      actorId: req.authUser.userId,
+      action: 'invitation.created',
+      resourceType: 'invitation',
+      resourceId: inv.id,
+      metadata: { email: inv.email, role: inv.role },
+    });
+    return { ...inv, status: 'pending' };
+  }
+
+  @Delete('organisations/:id/invitations/:inviteId')
+  @RequireRole('ADMIN')
+  revokeInvitation(@Req() req: AuthedRequest, @Param('id') id: string, @Param('inviteId') inviteId: string) {
+    if (id !== req.authUser.organisationId) {
+      throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot revoke invitation for another team' });
+    }
+    return { deleted: this.store.sqlite.deleteInvitation(id, inviteId) };
+  }
+
+  @Post('oauth2/pkce/start')
+  startOAuth2Pkce(@Body() rawBody: unknown) {
+    const input = OAuth2PkceStartSchema.parse(rawBody);
+    const { codeVerifier, codeChallenge, state } = generatePkcePair();
+    this.pkceStates.set(state, { codeVerifier, expiresAt: Date.now() + 10 * 60 * 1000 });
+    const authorizationUrl = buildAuthorizationUrl({
+      authorizationUrl: input.authorizationUrl,
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      scope: input.scope,
+      state,
+      codeChallenge,
+    });
+    return { authorizationUrl, state };
+  }
+
+  @Post('oauth2/pkce/exchange')
+  async exchangeOAuth2Pkce(@Body() rawBody: unknown) {
+    const input = OAuth2PkceExchangeSchema.parse(rawBody);
+    const pending = this.pkceStates.get(input.state);
+    this.pkceStates.delete(input.state);
+    if (!pending || pending.expiresAt < Date.now()) {
+      throw new BadRequestException({ code: 'INVALID_OAUTH_STATE', message: 'OAuth2 state is invalid or expired' });
+    }
+    try {
+      return await exchangeAuthorizationCode({
+        tokenUrl: input.tokenUrl,
+        clientId: input.clientId,
+        clientSecret: input.clientSecret,
+        code: input.code,
+        redirectUri: input.redirectUri,
+        codeVerifier: pending.codeVerifier,
+      });
+    } catch (err) {
+      throw new BadRequestException({
+        code: 'OAUTH2_EXCHANGE_FAILED',
+        message: err instanceof Error ? err.message : 'OAuth2 authorization code exchange failed',
+      });
+    }
+  }
+
+  @Post('oauth2/client-credentials')
+  async exchangeOAuth2ClientCreds(@Body() rawBody: unknown) {
+    const input = OAuth2ClientCredsSchema.parse(rawBody);
+    try {
+      return await exchangeClientCredentials(input);
+    } catch (err) {
+      throw new BadRequestException({
+        code: 'OAUTH2_CLIENT_CREDENTIALS_FAILED',
+        message: err instanceof Error ? err.message : 'OAuth2 client credentials failed',
+      });
+    }
+  }
+
+  @Post('oauth2/refresh')
+  async refreshOAuth2(@Body() rawBody: unknown) {
+    const input = OAuth2RefreshSchema.parse(rawBody);
+    try {
+      return await refreshOAuth2Token(input);
+    } catch (err) {
+      throw new BadRequestException({
+        code: 'OAUTH2_REFRESH_FAILED',
+        message: err instanceof Error ? err.message : 'OAuth2 token refresh failed',
+      });
+    }
+  }
+
+  @Post('invitations/accept')
+  acceptInvitation(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const input = AcceptInviteSchema.parse(rawBody);
+    const inv = this.store.sqlite.findInvitationByToken(input.token.trim());
+    if (!inv) {
+      throw new NotFoundException({ code: 'INVITE_NOT_FOUND', message: 'Invitation token is invalid' });
+    }
+    if (inv.status !== 'pending') {
+      throw new BadRequestException({ code: 'INVITE_ALREADY_USED', message: 'Invitation has already been accepted' });
+    }
+    const org = this.store.organisations.get(inv.organisationId);
+    if (!org) {
+      throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Team no longer exists' });
+    }
+    const list = this.store.members.get(inv.organisationId) ?? [];
+    const existing = list.find(
+      (m) => m.userId === req.authUser.userId || m.email.toLowerCase() === req.authUser.email.toLowerCase(),
+    );
+    const role = RoleSchema.parse(inv.role);
+    if (existing) {
+      existing.role = role;
+    } else {
+      list.push({
+        id: newId('mem'),
+        organisationId: inv.organisationId,
+        userId: req.authUser.userId,
+        email: req.authUser.email,
+        displayName: req.authUser.displayName,
+        role,
+        createdAt: new Date().toISOString(),
+      });
+      this.store.members.set(inv.organisationId, list);
+    }
+    this.store.sqlite.markInvitationAccepted(inv.id);
+    const accessToken = signSessionToken({
+      userId: req.authUser.userId,
+      email: req.authUser.email,
+      displayName: req.authUser.displayName,
+      organisationId: inv.organisationId,
+      role,
+    });
+    return {
+      organisation: org,
+      role,
+      accessToken,
+      user: {
+        userId: req.authUser.userId,
+        email: req.authUser.email,
+        displayName: req.authUser.displayName,
+        organisationId: inv.organisationId,
+        role,
+      },
+    };
+  }
+
+  private findUserMemberships(userId: string, email: string): Array<{ organisationId: string; role: Role }> {
+    const matches: Array<{ organisationId: string; role: Role }> = [];
+    const lowerEmail = email.toLowerCase();
+    for (const [orgId, list] of this.store.members.entries()) {
+      const m = list.find((item) => item.userId === userId || item.email.toLowerCase() === lowerEmail);
+      if (m) matches.push({ organisationId: orgId, role: m.role });
+    }
+    return matches;
+  }
+
+  @Get('organisations/:id/members')
+  listMembers(@Req() req: AuthedRequest, @Param('id') id: string) {
+    if (id !== req.authUser.organisationId) return { items: [] };
+    return { items: this.store.members.get(id) ?? [] };
+  }
+
+  @Post('organisations/:id/members')
+  @RequireRole('ADMIN')
+  addMember(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
+    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    const input = AddMemberSchema.parse(rawBody);
+    const userId = `user-${Buffer.from(input.email).toString('hex').slice(0, 12)}`;
+    const list = this.store.members.get(id) ?? [];
+    const existing = list.find((m) => m.userId === userId);
+    if (existing) {
+      existing.role = input.role;
+      return existing;
+    }
+    const member = {
+      id: newId('mem'),
+      organisationId: id,
+      userId,
+      email: input.email,
+      displayName: input.displayName,
+      role: input.role,
+      createdAt: new Date().toISOString(),
+    };
+    list.push(member);
+    this.store.members.set(id, list);
+    this.store.sqlite.upsertOrgMember(member);
+    this.store.recordAudit({
+      organisationId: id,
+      actorId: req.authUser.userId,
+      action: 'member.added',
+      resourceType: 'membership',
+      resourceId: member.id,
+      metadata: { role: member.role },
+    });
+    return member;
+  }
+
+  @Patch('organisations/:id/members/:memberId')
+  @RequireRole('ADMIN')
+  updateMemberRole(
+    @Req() req: AuthedRequest,
+    @Param('id') id: string,
+    @Param('memberId') memberId: string,
+    @Body() rawBody: unknown,
+  ) {
+    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    const role = RoleSchema.parse((rawBody as { role?: unknown })?.role);
+    const list = this.store.members.get(id) ?? [];
+    const found = list.find((m) => m.id === memberId);
+    if (!found) return { updated: false };
+    found.role = role;
+    return found;
+  }
+
+  @Delete('organisations/:id/members/:memberId')
+  @RequireRole('ADMIN')
+  removeMember(@Req() req: AuthedRequest, @Param('id') id: string, @Param('memberId') memberId: string) {
+    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    const list = this.store.members.get(id) ?? [];
+    this.store.members.set(id, list.filter((m) => m.id !== memberId));
+    return { deleted: true };
+  }
+
+  @Get('audit')
+  @RequireRole('ADMIN')
+  listAudit(@Req() req: AuthedRequest) {
+    return { items: this.store.auditLogs.filter((a) => a.organisationId === req.authUser.organisationId) };
+  }
+
+  // --- P8-04: SAML 2.0 SSO & SCIM 2.0 Directory Provisioning ---
+  @Get('organisations/:id/sso-scim')
+  @RequireRole('ADMIN')
+  getSsoScimConfig(@Req() req: AuthedRequest, @Param('id') id: string) {
+    if (id !== req.authUser.organisationId) {
+      throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant access denied' });
+    }
+    const existing = this.store.sqlite.getOrgSsoScim(id) ?? {};
+    return {
+      samlEnabled: Boolean(existing.samlEnabled),
+      idpEntityId: String(existing.idpEntityId ?? ''),
+      idpSsoUrl: String(existing.idpSsoUrl ?? ''),
+      idpCertPem: String(existing.idpCertPem ?? ''),
+      defaultRole: String(existing.defaultRole ?? 'VIEWER'),
+      groupRoleMap: (existing.groupRoleMap as Record<string, string>) ?? {},
+      scimEnabled: Boolean(existing.scimEnabled),
+      scimBearerToken: existing.scimBearerToken ? String(existing.scimBearerToken) : '',
+      spEntityId: `silkkite:sp:${id}`,
+      acsUrl: `/api/v1/auth/saml/acs/${id}`,
+      metadataUrl: `/api/v1/auth/saml/metadata/${id}`,
+      scimBaseUrl: `/api/v1/scim/v2`,
+      scimGroups: this.store.sqlite.listScimGroups(id),
+    };
+  }
+
+  @Put('organisations/:id/sso-scim')
+  @RequireRole('ADMIN')
+  updateSsoScimConfig(
+    @Req() req: AuthedRequest,
+    @Param('id') id: string,
+    @Body() rawBody: unknown,
+  ) {
+    if (id !== req.authUser.organisationId) {
+      throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant access denied' });
+    }
+    const body = z
+      .object({
+        samlEnabled: z.boolean().default(false),
+        idpEntityId: z.string().default(''),
+        idpSsoUrl: z.string().default(''),
+        idpCertPem: z.string().default(''),
+        defaultRole: RoleSchema.default('VIEWER'),
+        groupRoleMap: z.record(RoleSchema).default({}),
+        scimEnabled: z.boolean().default(false),
+        rotateScimToken: z.boolean().optional(),
+      })
+      .parse(rawBody);
+    const prev = this.store.sqlite.getOrgSsoScim(id) ?? {};
+    let scimBearerToken = typeof prev.scimBearerToken === 'string' ? prev.scimBearerToken : '';
+    if ((body.scimEnabled && !scimBearerToken) || body.rotateScimToken) {
+      scimBearerToken = `sk_scim_${randomBytes(18).toString('hex')}`;
+    }
+    const nextConfig = {
+      samlEnabled: body.samlEnabled,
+      idpEntityId: body.idpEntityId,
+      idpSsoUrl: body.idpSsoUrl,
+      idpCertPem: body.idpCertPem,
+      defaultRole: body.defaultRole,
+      groupRoleMap: body.groupRoleMap,
+      scimEnabled: body.scimEnabled,
+      scimBearerToken,
+    };
+    this.store.sqlite.upsertOrgSsoScim(id, nextConfig);
+    return {
+      ...nextConfig,
+      spEntityId: `silkkite:sp:${id}`,
+      acsUrl: `/api/v1/auth/saml/acs/${id}`,
+      metadataUrl: `/api/v1/auth/saml/metadata/${id}`,
+      scimBaseUrl: `/api/v1/scim/v2`,
+      scimGroups: this.store.sqlite.listScimGroups(id),
+    };
+  }
+
+  @Public()
+  @Get('auth/saml/metadata/:orgId')
+  getSamlMetadata(@Param('orgId') orgId: string, @Res() res: Response) {
+    const entityId = `silkkite:sp:${orgId}`;
+    const acsUrl = `/api/v1/auth/saml/acs/${orgId}`;
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="${entityId}">
+  <md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>
+    <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="${acsUrl}" index="1" isDefault="true"/>
+  </md:SPSSODescriptor>
+</md:EntityDescriptor>`;
+    res.setHeader('Content-Type', 'application/samlmetadata+xml');
+    res.send(xml);
+  }
+
+  @Public()
+  @Get('auth/saml/lookup')
+  lookupSamlOrg(@Req() req: AuthedRequest) {
+    const orgId = (req.query?.orgId as string | undefined)?.trim() || 'org-default';
+    const cfg = this.store.sqlite.getOrgSsoScim(orgId);
+    return {
+      orgId,
+      samlEnabled: Boolean(cfg?.samlEnabled),
+      idpSsoUrl: String(cfg?.idpSsoUrl ?? ''),
+      acsUrl: `/api/v1/auth/saml/acs/${orgId}`,
+      metadataUrl: `/api/v1/auth/saml/metadata/${orgId}`,
+    };
+  }
+
+  @Public()
+  @Post('auth/saml/acs/:orgId')
+  async handleSamlAcs(@Param('orgId') orgId: string, @Body() rawBody: unknown) {
+    const cfg = this.store.sqlite.getOrgSsoScim(orgId);
+    if (!cfg || !cfg.samlEnabled) {
+      throw new UnauthorizedException({ code: 'SAML_DISABLED', message: 'SAML 2.0 SSO is not enabled for this organisation' });
+    }
+    const body = z
+      .object({
+        SAMLResponse: z.string().min(1),
+        RelayState: z.string().optional(),
+      })
+      .parse(rawBody);
+    const decodedXml = Buffer.from(body.SAMLResponse, 'base64').toString('utf8');
+    const sigCheck = verifySamlAssertionCertAndSig(decodedXml, cfg.idpCertPem ? String(cfg.idpCertPem) : undefined);
+    if (!sigCheck.verified) {
+      throw new UnauthorizedException({
+        code: 'INVALID_SAML_SIGNATURE',
+        message: sigCheck.reason ?? 'SAML signature/certificate verification failed',
+      });
+    }
+    const nameIdMatch =
+      decodedXml.match(/<(?:\w+:)?NameID[^>]*>([^<]+)<\/(?:\w+:)?NameID>/i) ??
+      decodedXml.match(/email["']?\s*[:=]\s*["']([^"']+@[^"']+)/i);
+    const email = nameIdMatch?.[1]?.trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      throw new BadRequestException({ code: 'INVALID_SAML_ASSERTION', message: 'SAMLResponse missing valid NameID email' });
+    }
+    const displayNameMatch = decodedXml.match(/Name="displayName"[^>]*>\s*<(?:\w+:)?AttributeValue[^>]*>([^<]+)</i);
+    const displayName = displayNameMatch?.[1]?.trim() || email.split('@')[0]!;
+    const groupMatches = [...decodedXml.matchAll(/Name="groups"[^>]*>[\s\S]*?<(?:\w+:)?AttributeValue[^>]*>([^<]+)</gi)].map(
+      (m) => m[1]!.trim(),
+    );
+    const groupMap = (cfg.groupRoleMap as Record<string, Role> | undefined) ?? {};
+    let resolvedRole: Role = (cfg.defaultRole as Role | undefined) ?? 'VIEWER';
+    for (const g of groupMatches) {
+      if (groupMap[g]) {
+        resolvedRole = groupMap[g]!;
+        break;
+      }
+    }
+
+    let user = this.store.sqlite.findUserByEmail(email);
+    if (!user) {
+      user = {
+        id: newId('usr'),
+        email,
+        displayName,
+        passwordHash: hashPassword(randomBytes(24).toString('hex')),
+        createdAt: new Date().toISOString(),
+      };
+      this.store.sqlite.createUser(user);
+    }
+    const org = this.store.organisations.get(orgId);
+    if (!org) throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Organisation not found' });
+    const list = this.store.members.get(orgId) ?? [];
+    const existingMember = list.find((m) => m.userId === user.id || m.email.toLowerCase() === email);
+    if (existingMember) {
+      existingMember.role = resolvedRole;
+      this.store.sqlite.upsertOrgMember(existingMember);
+    } else {
+      const mem = {
+        id: newId('mem'),
+        organisationId: orgId,
+        userId: user.id,
+        email,
+        displayName: user.displayName,
+        role: resolvedRole,
+        createdAt: new Date().toISOString(),
+      };
+      list.push(mem);
+      this.store.members.set(orgId, list);
+      this.store.sqlite.upsertOrgMember(mem);
+    }
+
+    const token = await signSessionToken({
+      userId: user.id,
+      email: user.email,
+      displayName: user.displayName,
+      organisationId: orgId,
+      role: resolvedRole,
+    });
+    return {
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        displayName: user.displayName,
+        organisationId: orgId,
+        role: resolvedRole,
+      },
+      relayState: body.RelayState,
+    };
+  }
+
+  private resolveScimOrg(authorizationHeader?: string): string {
+    const token = authorizationHeader?.replace(/^Bearer\s+/i, '').trim() ?? '';
+    if (!token) {
+      throw new UnauthorizedException({ code: 'SCIM_AUTH_REQUIRED', message: 'SCIM Bearer token required' });
+    }
+    const match = this.store.sqlite.findOrgByScimToken(token);
+    if (!match) {
+      throw new UnauthorizedException({ code: 'INVALID_SCIM_TOKEN', message: 'Invalid or disabled SCIM token' });
+    }
+    return match.organisationId;
+  }
+
+  @Public()
+  @Get('scim/v2/Users')
+  scimListUsers(@Headers('authorization') authHeader?: string) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const members = this.store.members.get(orgId) ?? [];
+    return {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
+      totalResults: members.length,
+      Resources: members.map((m) => ({
+        schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+        id: m.userId,
+        userName: m.email,
+        displayName: m.displayName,
+        active: true,
+        emails: [{ value: m.email, primary: true }],
+        roles: [{ value: m.role }],
+      })),
+    };
+  }
+
+  @Public()
+  @Post('scim/v2/Users')
+  scimCreateUser(@Headers('authorization') authHeader: string | undefined, @Body() rawBody: unknown) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const body = z
+      .object({
+        userName: z.string().email(),
+        displayName: z.string().optional(),
+        active: z.boolean().default(true),
+        roles: z.array(z.object({ value: RoleSchema })).optional(),
+      })
+      .parse(rawBody);
+    const email = body.userName.toLowerCase();
+    const displayName = body.displayName || email.split('@')[0]!;
+    const role: Role = body.roles?.[0]?.value ?? 'VIEWER';
+    let user = this.store.sqlite.findUserByEmail(email);
+    if (!user) {
+      user = {
+        id: newId('usr'),
+        email,
+        displayName,
+        passwordHash: hashPassword(randomBytes(24).toString('hex')),
+        createdAt: new Date().toISOString(),
+      };
+      this.store.sqlite.createUser(user);
+    }
+    const list = this.store.members.get(orgId) ?? [];
+    let member = list.find((m) => m.userId === user.id);
+    if (!member) {
+      member = {
+        id: newId('mem'),
+        organisationId: orgId,
+        userId: user.id,
+        email,
+        displayName,
+        role,
+        createdAt: new Date().toISOString(),
+      };
+      list.push(member);
+      this.store.members.set(orgId, list);
+    } else {
+      member.role = role;
+      member.displayName = displayName;
+    }
+    this.store.sqlite.upsertOrgMember(member);
+    return {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+      id: user.id,
+      userName: email,
+      displayName,
+      active: body.active,
+      roles: [{ value: role }],
+    };
+  }
+
+  @Public()
+  @Patch('scim/v2/Users/:id')
+  scimUpdateUser(
+    @Headers('authorization') authHeader: string | undefined,
+    @Param('id') userId: string,
+    @Body() rawBody: unknown,
+  ) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const list = this.store.members.get(orgId) ?? [];
+    const member = list.find((m) => m.userId === userId);
+    if (!member) throw new NotFoundException({ code: 'SCIM_USER_NOT_FOUND', message: 'SCIM user not found' });
+    const body = rawBody as { displayName?: string; active?: boolean; roles?: Array<{ value: Role }> };
+    if (body.active === false) {
+      this.store.members.set(orgId, list.filter((m) => m.userId !== userId));
+      return { id: userId, active: false };
+    }
+    if (body.displayName) member.displayName = body.displayName;
+    if (body.roles?.[0]?.value) member.role = RoleSchema.parse(body.roles[0].value);
+    this.store.sqlite.upsertOrgMember(member);
+    return {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+      id: member.userId,
+      userName: member.email,
+      displayName: member.displayName,
+      active: true,
+      roles: [{ value: member.role }],
+    };
+  }
+
+  @Public()
+  @Delete('scim/v2/Users/:id')
+  scimDeleteUser(@Headers('authorization') authHeader: string | undefined, @Param('id') userId: string) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const list = this.store.members.get(orgId) ?? [];
+    this.store.members.set(orgId, list.filter((m) => m.userId !== userId));
+    return { deleted: true };
+  }
+
+  @Public()
+  @Get('scim/v2/Groups')
+  scimListGroups(@Headers('authorization') authHeader?: string) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const groups = this.store.sqlite.listScimGroups(orgId);
+    return {
+      schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
+      totalResults: groups.length,
+      Resources: groups.map((g) => ({
+        schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+        id: g.id,
+        displayName: g.displayName,
+        role: g.role,
+        members: g.memberUserIds.map((uid) => ({ value: uid })),
+      })),
+    };
+  }
+
+  @Public()
+  @Post('scim/v2/Groups')
+  scimCreateGroup(@Headers('authorization') authHeader: string | undefined, @Body() rawBody: unknown) {
+    const orgId = this.resolveScimOrg(authHeader);
+    const body = z
+      .object({
+        displayName: z.string().min(1),
+        role: RoleSchema.default('VIEWER'),
+        members: z.array(z.object({ value: z.string() })).default([]),
+      })
+      .parse(rawBody);
+    const memberUserIds = body.members.map((m) => m.value);
+    const group = this.store.sqlite.upsertScimGroup({
+      id: newId('scimgrp'),
+      organisationId: orgId,
+      displayName: body.displayName,
+      role: body.role,
+      memberUserIds,
+      createdAt: new Date().toISOString(),
+    });
+    // Automated RBAC role sync for group members
+    const orgMembers = this.store.members.get(orgId) ?? [];
+    for (const uid of memberUserIds) {
+      const m = orgMembers.find((item) => item.userId === uid);
+      if (m) {
+        m.role = body.role;
+        this.store.sqlite.upsertOrgMember(m);
+      }
+    }
+    return {
+      schemas: ['urn:ietf:params:scim:schemas:core:2.0:Group'],
+      id: group.id,
+      displayName: group.displayName,
+      role: group.role,
+      members: group.memberUserIds.map((uid) => ({ value: uid })),
+    };
+  }
+
+  @Public()
+  @Delete('scim/v2/Groups/:id')
+  scimDeleteGroup(@Headers('authorization') authHeader: string | undefined, @Param('id') id: string) {
+    const orgId = this.resolveScimOrg(authHeader);
+    return { deleted: this.store.sqlite.deleteScimGroup(orgId, id) };
+  }
+}

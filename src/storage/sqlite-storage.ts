@@ -1,0 +1,2112 @@
+import { randomBytes } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  CollectionSchema,
+  EnvironmentSchema,
+  FolderSchema,
+  RequestDefinitionSchema,
+  RunResultSchema,
+  SavedExampleSchema,
+  WorkspaceSchema,
+  type Collection,
+  type Environment,
+  type Folder,
+  type RequestDefinition,
+  type RunResult,
+  type SavedExample,
+  type SyncOperation,
+  type Workspace,
+} from '../contracts/index.js';
+
+const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
+  {
+    version: 1,
+    name: '001_initial_schema',
+    sql: `
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        visibility TEXT NOT NULL,
+        default_auth_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS collections (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        auth_json TEXT NOT NULL,
+        scripts_json TEXT NOT NULL,
+        variables_json TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS folders (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        parent_folder_id TEXT,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        auth_json TEXT NOT NULL,
+        scripts_json TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS requests (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        folder_id TEXT,
+        name TEXT NOT NULL,
+        protocol TEXT NOT NULL DEFAULT 'http',
+        method TEXT NOT NULL DEFAULT 'GET',
+        url_template TEXT NOT NULL DEFAULT '',
+        config_json TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS environments (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        variables_json TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS saved_examples (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        status_text TEXT NOT NULL DEFAULT '',
+        headers_json TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        version INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (request_id) REFERENCES requests(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS run_history (
+        run_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        request_id TEXT,
+        status TEXT NOT NULL,
+        status_code INTEGER,
+        method TEXT NOT NULL DEFAULT 'GET',
+        url TEXT NOT NULL DEFAULT '',
+        result_json TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sync_queue (
+        operation_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL UNIQUE,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        base_revision INTEGER NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS tombstones (
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        deleted_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, entity_id)
+      );
+    `,
+  },
+  {
+    version: 2,
+    name: '002_users_and_invitations',
+    sql: `
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS invitations (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        invited_by TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 3,
+    name: '003_lifecycle_and_collaboration',
+    sql: `
+      CREATE TABLE IF NOT EXISTS monitors (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        last_status TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS revisions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        author_email TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS comments (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        author_email TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS share_links (
+        token TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 4,
+    name: '004_collection_codes_and_links',
+    sql: `
+      CREATE TABLE IF NOT EXISTS collection_codes (
+        collection_id TEXT PRIMARY KEY,
+        code TEXT UNIQUE NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS collection_links (
+        user_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, collection_id),
+        FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
+      );
+    `,
+  },
+  {
+    version: 5,
+    name: '005_password_resets',
+    sql: `
+      CREATE TABLE IF NOT EXISTS password_resets (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
+    `,
+  },
+  {
+    version: 6,
+    name: '006_orgs_and_members',
+    sql: `
+      CREATE TABLE IF NOT EXISTS organisations (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS org_members (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_org_members_org ON org_members(organisation_id);
+    `,
+  },
+  {
+    version: 7,
+    name: '007_p8_enterprise_parity',
+    sql: `
+      CREATE TABLE IF NOT EXISTS api_specs (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        format TEXT NOT NULL DEFAULT 'yaml',
+        content TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        updated_by TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_api_specs_ws ON api_specs(workspace_id);
+
+      ALTER TABLE share_links ADD COLUMN config_json TEXT;
+
+      CREATE TABLE IF NOT EXISTS org_sso_scim (
+        organisation_id TEXT PRIMARY KEY,
+        config_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS scim_groups (
+        id TEXT PRIMARY KEY,
+        organisation_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'VIEWER',
+        member_user_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_scim_groups_org ON scim_groups(organisation_id);
+
+      CREATE TABLE IF NOT EXISTS git_connections (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        repo_url TEXT NOT NULL,
+        branch TEXT NOT NULL DEFAULT 'main',
+        file_path TEXT NOT NULL DEFAULT 'openapi.yaml',
+        token TEXT NOT NULL DEFAULT '',
+        last_synced_at TEXT,
+        last_commit_sha TEXT,
+        last_synced_content TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_git_connections_ws ON git_connections(workspace_id);
+
+      CREATE TABLE IF NOT EXISTS runner_nodes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        region TEXT NOT NULL DEFAULT 'local',
+        endpoint_url TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'online',
+        max_vus INTEGER NOT NULL DEFAULT 250,
+        last_heartbeat_at TEXT NOT NULL,
+        capabilities_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_runner_nodes_ws ON runner_nodes(workspace_id);
+
+      CREATE TABLE IF NOT EXISTS client_certificates (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        host_pattern TEXT NOT NULL,
+        cert_pem TEXT,
+        key_pem TEXT,
+        ca_pem TEXT,
+        pfx_base64 TEXT,
+        passphrase TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_client_certs_ws ON client_certificates(workspace_id);
+
+      CREATE TABLE IF NOT EXISTS org_governance_policies (
+        organisation_id TEXT PRIMARY KEY,
+        policy_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
+];
+
+export class ConflictError extends Error {
+  readonly code = 'VERSION_CONFLICT';
+  readonly serverVersion: number;
+  readonly expectedVersion: number;
+  readonly serverState?: unknown;
+
+  constructor(
+    entityType: string,
+    id: string,
+    expectedVersion: number,
+    serverVersion: number,
+    serverState?: unknown,
+  ) {
+    super(`Version conflict on ${entityType} ${id}: expected ${expectedVersion}, found ${serverVersion}`);
+    this.name = 'ConflictError';
+    this.expectedVersion = expectedVersion;
+    this.serverVersion = serverVersion;
+    this.serverState = serverState;
+  }
+}
+
+export class SqliteStorage {
+  private readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);',
+    );
+    const applied = new Set<number>(
+      (this.db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>).map(
+        (r) => r.version,
+      ),
+    );
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      this.db.exec('BEGIN;');
+      try {
+        this.db.exec(migration.sql);
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(migration.version, migration.name, new Date().toISOString());
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  listWorkspaces(): Workspace[] {
+    const rows = this.db.prepare('SELECT * FROM workspaces ORDER BY created_at ASC').all() as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) =>
+      WorkspaceSchema.parse({
+        id: r.id,
+        organisationId: r.organisation_id,
+        projectId: r.project_id,
+        name: r.name,
+        visibility: r.visibility,
+        defaultAuth: JSON.parse(String(r.default_auth_json)),
+        version: r.version,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }),
+    );
+  }
+
+  upsertWorkspace(ws: Workspace): Workspace {
+    const parsed = WorkspaceSchema.parse(ws);
+    const now = new Date().toISOString();
+    const createdAt = parsed.createdAt ?? now;
+    const updatedAt = parsed.updatedAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO workspaces (id, organisation_id, project_id, name, visibility, default_auth_json, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           visibility = excluded.visibility,
+           default_auth_json = excluded.default_auth_json,
+           version = excluded.version,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        parsed.id,
+        parsed.organisationId,
+        parsed.projectId,
+        parsed.name,
+        parsed.visibility,
+        JSON.stringify(parsed.defaultAuth),
+        parsed.version,
+        createdAt,
+        updatedAt,
+      );
+    return { ...parsed, createdAt, updatedAt };
+  }
+
+  listCollections(workspaceId: string): Collection[] {
+    const rows = this.db
+      .prepare('SELECT * FROM collections WHERE workspace_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) =>
+      CollectionSchema.parse({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        name: r.name,
+        description: r.description,
+        auth: JSON.parse(String(r.auth_json)),
+        scripts: JSON.parse(String(r.scripts_json)),
+        variables: JSON.parse(String(r.variables_json)),
+        sortOrder: r.sort_order,
+        version: r.version,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }),
+    );
+  }
+
+  getCollection(id: string): Collection | null {
+    const r = this.db.prepare('SELECT * FROM collections WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return CollectionSchema.parse({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      name: r.name,
+      description: r.description,
+      auth: JSON.parse(String(r.auth_json)),
+      scripts: JSON.parse(String(r.scripts_json)),
+      variables: JSON.parse(String(r.variables_json)),
+      sortOrder: r.sort_order,
+      version: r.version,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+
+  getOrCreateCollectionCode(collectionId: string): string {
+    const existing = this.db
+      .prepare('SELECT code FROM collection_codes WHERE collection_id = ?')
+      .get(collectionId) as { code: string } | undefined;
+    if (existing) return existing.code;
+
+    const now = new Date().toISOString();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const code = `PP-${randomBytes(3).toString('hex').toUpperCase()}`;
+      try {
+        this.db
+          .prepare('INSERT INTO collection_codes (collection_id, code, created_at) VALUES (?, ?, ?)')
+          .run(collectionId, code, now);
+        return code;
+      } catch {
+        // retry on rare collision
+      }
+    }
+    throw new Error('Failed to allocate unique collection code');
+  }
+
+  getCollectionByCode(rawCode: string): Collection | null {
+    const normalized = rawCode.trim().toUpperCase();
+    if (!normalized) return null;
+    const row = this.db
+      .prepare('SELECT collection_id FROM collection_codes WHERE UPPER(code) = ?')
+      .get(normalized) as { collection_id: string } | undefined;
+    if (!row) return null;
+    return this.getCollection(row.collection_id);
+  }
+
+  linkUserToCollection(userId: string, collectionId: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare('INSERT OR IGNORE INTO collection_links (user_id, collection_id, joined_at) VALUES (?, ?, ?)')
+      .run(userId, collectionId, now);
+  }
+
+  unlinkUserFromCollection(userId: string, collectionId: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM collection_links WHERE user_id = ? AND collection_id = ?')
+      .run(userId, collectionId);
+    return res.changes > 0;
+  }
+
+  isUserLinkedToCollection(userId: string, collectionId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM collection_links WHERE user_id = ? AND collection_id = ?')
+      .get(userId, collectionId);
+    return Boolean(row);
+  }
+
+  listCollectionJoinedUsers(collectionId: string): Array<{
+    userId: string;
+    email: string;
+    displayName: string;
+    joinedAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT l.user_id, l.joined_at, u.email, u.display_name
+         FROM collection_links l
+         LEFT JOIN users u ON u.id = l.user_id
+         WHERE l.collection_id = ?
+         ORDER BY l.joined_at DESC`,
+      )
+      .all(collectionId) as Array<{
+      user_id: string;
+      joined_at: string;
+      email: string | null;
+      display_name: string | null;
+    }>;
+    return rows.map((r) => ({
+      userId: r.user_id,
+      email: r.email ?? r.user_id,
+      displayName: r.display_name ?? r.email ?? 'Joined User',
+      joinedAt: r.joined_at,
+    }));
+  }
+
+  listLinkedCollectionsForUser(userId: string): Collection[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.* FROM collections c
+         INNER JOIN collection_links l ON l.collection_id = c.id
+         WHERE l.user_id = ?
+         ORDER BY c.sort_order ASC, c.name ASC`,
+      )
+      .all(userId) as Array<Record<string, unknown>>;
+    return rows.map((r) =>
+      CollectionSchema.parse({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        name: r.name,
+        description: r.description,
+        auth: JSON.parse(String(r.auth_json)),
+        scripts: JSON.parse(String(r.scripts_json)),
+        variables: JSON.parse(String(r.variables_json)),
+        sortOrder: r.sort_order,
+        version: r.version,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }),
+    );
+  }
+
+  saveCollection(collection: Collection, expectedVersion?: number): Collection {
+    const parsed = CollectionSchema.parse(collection);
+    const existing = this.getCollection(parsed.id);
+    const now = new Date().toISOString();
+    if (existing) {
+      if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+        throw new ConflictError('collection', parsed.id, expectedVersion, existing.version);
+      }
+      const nextVersion = existing.version + 1;
+      this.db
+        .prepare(
+          `UPDATE collections SET name = ?, description = ?, auth_json = ?, scripts_json = ?, variables_json = ?, sort_order = ?, version = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          parsed.name,
+          parsed.description,
+          JSON.stringify(parsed.auth),
+          JSON.stringify(parsed.scripts),
+          JSON.stringify(parsed.variables),
+          parsed.sortOrder,
+          nextVersion,
+          now,
+          parsed.id,
+        );
+      return { ...parsed, version: nextVersion, createdAt: existing.createdAt, updatedAt: now };
+    }
+    const createdAt = parsed.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO collections (id, workspace_id, name, description, auth_json, scripts_json, variables_json, sort_order, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.id,
+        parsed.workspaceId,
+        parsed.name,
+        parsed.description,
+        JSON.stringify(parsed.auth),
+        JSON.stringify(parsed.scripts),
+        JSON.stringify(parsed.variables),
+        parsed.sortOrder,
+        parsed.version,
+        createdAt,
+        now,
+      );
+    return { ...parsed, createdAt, updatedAt: now };
+  }
+
+  deleteCollection(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM collections WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      this.recordTombstone('collection', id);
+      return true;
+    }
+    return false;
+  }
+
+  listFolders(collectionId: string): Folder[] {
+    const rows = this.db
+      .prepare('SELECT * FROM folders WHERE collection_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(collectionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapFolderRow(r));
+  }
+
+  getFolder(id: string): Folder | null {
+    const r = this.db.prepare('SELECT * FROM folders WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapFolderRow(r) : null;
+  }
+
+  private mapFolderRow(r: Record<string, unknown>): Folder {
+    return FolderSchema.parse({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      collectionId: r.collection_id,
+      parentFolderId: r.parent_folder_id ?? null,
+      name: r.name,
+      description: r.description,
+      auth: JSON.parse(String(r.auth_json)),
+      scripts: JSON.parse(String(r.scripts_json)),
+      sortOrder: r.sort_order,
+      version: r.version,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+
+  saveFolder(folder: Folder, expectedVersion?: number): Folder {
+    const parsed = FolderSchema.parse(folder);
+    if (parsed.parentFolderId) {
+      if (parsed.parentFolderId === parsed.id) throw new Error('Folder cannot be its own parent');
+      let cursor: string | null = parsed.parentFolderId;
+      const visited = new Set<string>([parsed.id]);
+      while (cursor) {
+        if (visited.has(cursor)) throw new Error('Folder cycle detected');
+        visited.add(cursor);
+        const parent = this.getFolder(cursor);
+        cursor = parent ? parent.parentFolderId : null;
+      }
+    }
+
+    const existing = this.getFolder(parsed.id);
+    const now = new Date().toISOString();
+    if (existing) {
+      if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+        throw new ConflictError('folder', parsed.id, expectedVersion, existing.version);
+      }
+      const nextVersion = existing.version + 1;
+      this.db
+        .prepare(
+          `UPDATE folders SET parent_folder_id = ?, name = ?, description = ?, auth_json = ?, scripts_json = ?, sort_order = ?, version = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          parsed.parentFolderId,
+          parsed.name,
+          parsed.description,
+          JSON.stringify(parsed.auth),
+          JSON.stringify(parsed.scripts),
+          parsed.sortOrder,
+          nextVersion,
+          now,
+          parsed.id,
+        );
+      return { ...parsed, version: nextVersion, createdAt: existing.createdAt, updatedAt: now };
+    }
+    const createdAt = parsed.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO folders (id, workspace_id, collection_id, parent_folder_id, name, description, auth_json, scripts_json, sort_order, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.id,
+        parsed.workspaceId,
+        parsed.collectionId,
+        parsed.parentFolderId,
+        parsed.name,
+        parsed.description,
+        JSON.stringify(parsed.auth),
+        JSON.stringify(parsed.scripts),
+        parsed.sortOrder,
+        parsed.version,
+        createdAt,
+        now,
+      );
+    return { ...parsed, createdAt, updatedAt: now };
+  }
+
+  deleteFolder(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM folders WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      this.recordTombstone('folder', id);
+      return true;
+    }
+    return false;
+  }
+
+  listRequests(collectionId: string): RequestDefinition[] {
+    const rows = this.db
+      .prepare('SELECT * FROM requests WHERE collection_id = ? ORDER BY sort_order ASC, created_at ASC')
+      .all(collectionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRequestRow(r));
+  }
+
+  getRequest(id: string): RequestDefinition | null {
+    const r = this.db.prepare('SELECT * FROM requests WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return r ? this.mapRequestRow(r) : null;
+  }
+
+  private mapRequestRow(r: Record<string, unknown>): RequestDefinition {
+    const cfg = JSON.parse(String(r.config_json)) as Record<string, unknown>;
+    return RequestDefinitionSchema.parse({
+      ...cfg,
+      id: r.id,
+      workspaceId: r.workspace_id,
+      collectionId: r.collection_id,
+      folderId: r.folder_id ?? null,
+      name: r.name,
+      protocol: r.protocol,
+      method: r.method,
+      urlTemplate: r.url_template,
+      sortOrder: r.sort_order,
+      version: r.version,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    });
+  }
+
+  saveRequest(reqDef: RequestDefinition, expectedVersion?: number): RequestDefinition {
+    const parsed = RequestDefinitionSchema.parse(reqDef);
+    const existing = this.getRequest(parsed.id);
+    const now = new Date().toISOString();
+    const configJson = JSON.stringify({
+      queryParams: parsed.queryParams,
+      headers: parsed.headers,
+      auth: parsed.auth,
+      body: parsed.body,
+      scripts: parsed.scripts,
+      settings: parsed.settings,
+      documentation: parsed.documentation,
+    });
+
+    if (existing) {
+      if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+        throw new ConflictError('request', parsed.id, expectedVersion, existing.version, existing);
+      }
+      const nextVersion = existing.version + 1;
+      this.db
+        .prepare(
+          `UPDATE requests SET collection_id = ?, folder_id = ?, name = ?, protocol = ?, method = ?, url_template = ?, config_json = ?, sort_order = ?, version = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          parsed.collectionId,
+          parsed.folderId,
+          parsed.name,
+          parsed.protocol,
+          parsed.method,
+          parsed.urlTemplate,
+          configJson,
+          parsed.sortOrder,
+          nextVersion,
+          now,
+          parsed.id,
+        );
+      return { ...parsed, version: nextVersion, createdAt: existing.createdAt, updatedAt: now };
+    }
+
+    const createdAt = parsed.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO requests (id, workspace_id, collection_id, folder_id, name, protocol, method, url_template, config_json, sort_order, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.id,
+        parsed.workspaceId,
+        parsed.collectionId,
+        parsed.folderId,
+        parsed.name,
+        parsed.protocol,
+        parsed.method,
+        parsed.urlTemplate,
+        configJson,
+        parsed.sortOrder,
+        parsed.version,
+        createdAt,
+        now,
+      );
+    return { ...parsed, createdAt, updatedAt: now };
+  }
+
+  deleteRequest(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM requests WHERE id = ?').run(id);
+    if (res.changes > 0) {
+      this.recordTombstone('request', id);
+      return true;
+    }
+    return false;
+  }
+
+  listEnvironments(workspaceId: string): Environment[] {
+    const rows = this.db
+      .prepare('SELECT * FROM environments WHERE workspace_id = ? ORDER BY created_at ASC')
+      .all(workspaceId) as Array<Record<string, unknown>>;
+    return rows.map((r) =>
+      EnvironmentSchema.parse({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        name: r.name,
+        variables: JSON.parse(String(r.variables_json)),
+        isActive: Boolean(r.is_active),
+        version: r.version,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      }),
+    );
+  }
+
+  saveEnvironment(env: Environment): Environment {
+    const parsed = EnvironmentSchema.parse(env);
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare('SELECT version, created_at FROM environments WHERE id = ?')
+      .get(parsed.id) as { version: number; created_at: string } | undefined;
+
+    if (existing) {
+      const nextVersion = existing.version + 1;
+      this.db
+        .prepare(
+          `UPDATE environments SET name = ?, variables_json = ?, is_active = ?, version = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          parsed.name,
+          JSON.stringify(parsed.variables),
+          parsed.isActive ? 1 : 0,
+          nextVersion,
+          now,
+          parsed.id,
+        );
+      return { ...parsed, version: nextVersion, createdAt: existing.created_at, updatedAt: now };
+    }
+    const createdAt = parsed.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO environments (id, workspace_id, name, variables_json, is_active, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.id,
+        parsed.workspaceId,
+        parsed.name,
+        JSON.stringify(parsed.variables),
+        parsed.isActive ? 1 : 0,
+        parsed.version,
+        createdAt,
+        now,
+      );
+    return { ...parsed, createdAt, updatedAt: now };
+  }
+
+  deleteEnvironment(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM environments WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  listExamples(requestId: string): SavedExample[] {
+    const rows = this.db
+      .prepare('SELECT * FROM saved_examples WHERE request_id = ? ORDER BY created_at DESC')
+      .all(requestId) as Array<Record<string, unknown>>;
+    return rows.map((r) =>
+      SavedExampleSchema.parse({
+        id: r.id,
+        workspaceId: r.workspace_id,
+        requestId: r.request_id,
+        name: r.name,
+        statusCode: r.status_code,
+        statusText: r.status_text,
+        headers: JSON.parse(String(r.headers_json)),
+        body: r.body,
+        version: r.version,
+        createdAt: r.created_at,
+      }),
+    );
+  }
+
+  saveExample(example: SavedExample): SavedExample {
+    const parsed = SavedExampleSchema.parse(example);
+    const createdAt = parsed.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO saved_examples (id, workspace_id, request_id, name, status_code, status_text, headers_json, body, version, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.id,
+        parsed.workspaceId,
+        parsed.requestId,
+        parsed.name,
+        parsed.statusCode,
+        parsed.statusText,
+        JSON.stringify(parsed.headers),
+        parsed.body,
+        parsed.version,
+        createdAt,
+      );
+    return { ...parsed, createdAt };
+  }
+
+  getExample(id: string): SavedExample | null {
+    const r = this.db.prepare('SELECT * FROM saved_examples WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return SavedExampleSchema.parse({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      requestId: r.request_id,
+      name: r.name,
+      statusCode: r.status_code,
+      statusText: r.status_text,
+      headers: JSON.parse(String(r.headers_json)),
+      body: r.body,
+      version: r.version,
+      createdAt: r.created_at,
+    });
+  }
+
+  deleteExample(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM saved_examples WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  recordRunHistory(workspaceId: string, result: RunResult): void {
+    const parsed = RunResultSchema.parse(result);
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO run_history (run_id, workspace_id, request_id, status, status_code, method, url, result_json, started_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.runId,
+        workspaceId,
+        parsed.requestId ?? null,
+        parsed.status,
+        parsed.statusCode,
+        parsed.redactedRequest?.method ?? 'GET',
+        parsed.redactedRequest?.url ?? '',
+        JSON.stringify(parsed),
+        parsed.startedAt,
+        parsed.finishedAt,
+      );
+  }
+
+  listRunHistory(workspaceId: string, limit = 50): RunResult[] {
+    const rows = this.db
+      .prepare(
+        'SELECT result_json FROM run_history WHERE workspace_id = ? ORDER BY started_at DESC LIMIT ?',
+      )
+      .all(workspaceId, limit) as Array<{ result_json: string }>;
+    return rows.map((r) => RunResultSchema.parse(JSON.parse(r.result_json)));
+  }
+
+  enqueueSyncOperation(op: SyncOperation): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO sync_queue (operation_id, idempotency_key, entity_type, entity_id, action, base_revision, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        op.operationId,
+        op.idempotencyKey,
+        op.entityType,
+        op.entityId,
+        op.action,
+        op.baseRevision,
+        JSON.stringify(op.payload),
+        op.timestamp,
+      );
+  }
+
+  private recordTombstone(entityType: string, entityId: string): void {
+    this.db
+      .prepare(
+        'INSERT OR REPLACE INTO tombstones (entity_type, entity_id, deleted_at) VALUES (?, ?, ?)',
+      )
+      .run(entityType, entityId, new Date().toISOString());
+  }
+
+  createUser(user: {
+    id: string;
+    email: string;
+    displayName: string;
+    passwordHash: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        'INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run(user.id, user.email.toLowerCase(), user.displayName, user.passwordHash, user.createdAt);
+  }
+
+  findUserByEmail(email: string): {
+    id: string;
+    email: string;
+    displayName: string;
+    passwordHash: string;
+    createdAt: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, email, display_name, password_hash, created_at FROM users WHERE email = ?',
+      )
+      .get(email.toLowerCase()) as
+      | { id: string; email: string; display_name: string; password_hash: string; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email,
+      displayName: row.display_name,
+      passwordHash: row.password_hash,
+      createdAt: row.created_at,
+    };
+  }
+
+  updateUserPassword(userId: string, passwordHash: string): void {
+    this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+  }
+
+  createPasswordReset(reset: {
+    id: string;
+    userId: string;
+    email: string;
+    tokenHash: string;
+    expiresAt: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL')
+      .run(reset.createdAt, reset.userId);
+    this.db
+      .prepare(
+        `INSERT INTO password_resets (id, user_id, email, token_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(reset.id, reset.userId, reset.email.toLowerCase(), reset.tokenHash, reset.expiresAt, reset.createdAt);
+  }
+
+  findValidPasswordResetByTokenHash(
+    tokenHash: string,
+    nowIso: string,
+  ): { id: string; userId: string; email: string; expiresAt: string } | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, user_id, email, expires_at
+         FROM password_resets
+         WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+      )
+      .get(tokenHash, nowIso) as
+      | { id: string; user_id: string; email: string; expires_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      email: row.email,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  markPasswordResetUsed(id: string, usedAt: string): void {
+    this.db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(usedAt, id);
+  }
+
+  upsertOrganisation(org: { id: string; name: string; slug: string; createdAt: string }): void {
+    this.db
+      .prepare(
+        `INSERT INTO organisations (id, name, slug, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, slug = excluded.slug`,
+      )
+      .run(org.id, org.name, org.slug, org.createdAt);
+  }
+
+  listOrganisations(): Array<{ id: string; name: string; slug: string; createdAt: string }> {
+    const rows = this.db.prepare('SELECT id, name, slug, created_at FROM organisations').all() as Array<{
+      id: string;
+      name: string;
+      slug: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({ id: r.id, name: r.name, slug: r.slug, createdAt: r.created_at }));
+  }
+
+  upsertOrgMember(member: {
+    id: string;
+    organisationId: string;
+    userId: string;
+    email: string;
+    displayName: string;
+    role: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO org_members (id, organisation_id, user_id, email, display_name, role, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET role = excluded.role, display_name = excluded.display_name`,
+      )
+      .run(
+        member.id,
+        member.organisationId,
+        member.userId,
+        member.email.toLowerCase(),
+        member.displayName,
+        member.role,
+        member.createdAt,
+      );
+  }
+
+  listOrgMembers(): Array<{
+    id: string;
+    organisationId: string;
+    userId: string;
+    email: string;
+    displayName: string;
+    role: string;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare('SELECT id, organisation_id, user_id, email, display_name, role, created_at FROM org_members')
+      .all() as Array<{
+      id: string;
+      organisation_id: string;
+      user_id: string;
+      email: string;
+      display_name: string;
+      role: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      organisationId: r.organisation_id,
+      userId: r.user_id,
+      email: r.email,
+      displayName: r.display_name,
+      role: r.role,
+      createdAt: r.created_at,
+    }));
+  }
+
+  createInvitation(inv: {
+    id: string;
+    organisationId: string;
+    email: string;
+    role: string;
+    token: string;
+    invitedBy: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO invitations (id, organisation_id, email, role, token, invited_by, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(inv.id, inv.organisationId, inv.email.toLowerCase(), inv.role, inv.token, inv.invitedBy, inv.createdAt);
+  }
+
+  listInvitations(organisationId: string): Array<{
+    id: string;
+    organisationId: string;
+    email: string;
+    role: string;
+    token: string;
+    invitedBy: string;
+    status: string;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, organisation_id, email, role, token, invited_by, status, created_at
+         FROM invitations WHERE organisation_id = ? ORDER BY created_at DESC`,
+      )
+      .all(organisationId) as Array<{
+      id: string;
+      organisation_id: string;
+      email: string;
+      role: string;
+      token: string;
+      invited_by: string;
+      status: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      organisationId: r.organisation_id,
+      email: r.email,
+      role: r.role,
+      token: r.token,
+      invitedBy: r.invited_by,
+      status: r.status,
+      createdAt: r.created_at,
+    }));
+  }
+
+  findInvitationByToken(token: string): {
+    id: string;
+    organisationId: string;
+    email: string;
+    role: string;
+    token: string;
+    invitedBy: string;
+    status: string;
+    createdAt: string;
+  } | null {
+    const r = this.db
+      .prepare(
+        `SELECT id, organisation_id, email, role, token, invited_by, status, created_at
+         FROM invitations WHERE token = ?`,
+      )
+      .get(token) as
+      | {
+          id: string;
+          organisation_id: string;
+          email: string;
+          role: string;
+          token: string;
+          invited_by: string;
+          status: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      id: r.id,
+      organisationId: r.organisation_id,
+      email: r.email,
+      role: r.role,
+      token: r.token,
+      invitedBy: r.invited_by,
+      status: r.status,
+      createdAt: r.created_at,
+    };
+  }
+
+  markInvitationAccepted(id: string): void {
+    this.db.prepare(`UPDATE invitations SET status = 'accepted' WHERE id = ?`).run(id);
+  }
+
+  deleteInvitation(organisationId: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM invitations WHERE id = ? AND organisation_id = ?')
+      .run(id, organisationId);
+    return res.changes > 0;
+  }
+
+  saveMonitor(m: {
+    id: string;
+    workspaceId: string;
+    collectionId: string;
+    name: string;
+    intervalMinutes: number;
+    enabled: boolean;
+    lastRunAt?: string | null;
+    lastStatus?: string | null;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO monitors (id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        m.id,
+        m.workspaceId,
+        m.collectionId,
+        m.name,
+        m.intervalMinutes,
+        m.enabled ? 1 : 0,
+        m.lastRunAt ?? null,
+        m.lastStatus ?? null,
+        m.createdAt,
+      );
+  }
+
+  listMonitors(workspaceId: string): Array<{
+    id: string;
+    workspaceId: string;
+    collectionId: string;
+    name: string;
+    intervalMinutes: number;
+    enabled: boolean;
+    lastRunAt: string | null;
+    lastStatus: string | null;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at
+         FROM monitors WHERE workspace_id = ? ORDER BY created_at DESC`,
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      workspace_id: string;
+      collection_id: string;
+      name: string;
+      interval_minutes: number;
+      enabled: number;
+      last_run_at: string | null;
+      last_status: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      collectionId: r.collection_id,
+      name: r.name,
+      intervalMinutes: r.interval_minutes,
+      enabled: Boolean(r.enabled),
+      lastRunAt: r.last_run_at,
+      lastStatus: r.last_status,
+      createdAt: r.created_at,
+    }));
+  }
+
+  deleteMonitor(workspaceId: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM monitors WHERE id = ? AND workspace_id = ?')
+      .run(id, workspaceId);
+    return res.changes > 0;
+  }
+
+  recordRevision(rev: {
+    id: string;
+    workspaceId: string;
+    entityType: string;
+    entityId: string;
+    version: number;
+    snapshotJson: string;
+    authorEmail: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO revisions (id, workspace_id, entity_type, entity_id, version, snapshot_json, author_email, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rev.id,
+        rev.workspaceId,
+        rev.entityType,
+        rev.entityId,
+        rev.version,
+        rev.snapshotJson,
+        rev.authorEmail,
+        rev.createdAt,
+      );
+  }
+
+  listRevisions(entityId: string): Array<{
+    id: string;
+    version: number;
+    authorEmail: string;
+    createdAt: string;
+    snapshot: unknown;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, version, author_email, created_at, snapshot_json
+         FROM revisions WHERE entity_id = ? ORDER BY version DESC LIMIT 50`,
+      )
+      .all(entityId) as Array<{
+      id: string;
+      version: number;
+      author_email: string;
+      created_at: string;
+      snapshot_json: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      version: r.version,
+      authorEmail: r.author_email,
+      createdAt: r.created_at,
+      snapshot: JSON.parse(r.snapshot_json) as unknown,
+    }));
+  }
+
+  addComment(c: {
+    id: string;
+    workspaceId: string;
+    requestId: string;
+    authorEmail: string;
+    body: string;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO comments (id, workspace_id, request_id, author_email, body, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(c.id, c.workspaceId, c.requestId, c.authorEmail, c.body, c.createdAt);
+  }
+
+  listComments(requestId: string): Array<{
+    id: string;
+    requestId: string;
+    authorEmail: string;
+    body: string;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, request_id, author_email, body, created_at
+         FROM comments WHERE request_id = ? ORDER BY created_at ASC`,
+      )
+      .all(requestId) as Array<{
+      id: string;
+      request_id: string;
+      author_email: string;
+      body: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      requestId: r.request_id,
+      authorEmail: r.author_email,
+      body: r.body,
+      createdAt: r.created_at,
+    }));
+  }
+
+  deleteComment(workspaceId: string, id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM comments WHERE id = ? AND workspace_id = ?')
+      .run(id, workspaceId);
+    return res.changes > 0;
+  }
+
+  createShareLink(link: {
+    token: string;
+    workspaceId: string;
+    collectionId: string;
+    createdBy: string;
+    createdAt: string;
+    config?: Record<string, unknown>;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO share_links (token, workspace_id, collection_id, created_by, created_at, config_json)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(token) DO UPDATE SET
+           collection_id = excluded.collection_id,
+           config_json = excluded.config_json`,
+      )
+      .run(
+        link.token,
+        link.workspaceId,
+        link.collectionId,
+        link.createdBy,
+        link.createdAt,
+        link.config ? JSON.stringify(link.config) : null,
+      );
+  }
+
+  findShareLink(token: string): {
+    token: string;
+    workspaceId: string;
+    collectionId: string;
+    createdBy: string;
+    createdAt: string;
+    config?: Record<string, unknown>;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT token, workspace_id, collection_id, created_by, created_at, config_json
+         FROM share_links WHERE token = ?`,
+      )
+      .get(token) as
+      | {
+          token: string;
+          workspace_id: string;
+          collection_id: string;
+          created_by: string;
+          created_at: string;
+          config_json: string | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      token: row.token,
+      workspaceId: row.workspace_id,
+      collectionId: row.collection_id,
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+      config: row.config_json ? (JSON.parse(row.config_json) as Record<string, unknown>) : undefined,
+    };
+  }
+
+  // --- P8-01: OpenAPI Specs ---
+  listApiSpecs(workspaceId: string): Array<{
+    id: string;
+    workspaceId: string;
+    name: string;
+    format: 'yaml' | 'json';
+    content: string;
+    version: number;
+    updatedAt: string;
+    updatedBy: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, name, format, content, version, updated_at, updated_by
+         FROM api_specs WHERE workspace_id = ? ORDER BY updated_at DESC`,
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      workspace_id: string;
+      name: string;
+      format: 'yaml' | 'json';
+      content: string;
+      version: number;
+      updated_at: string;
+      updated_by: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      name: r.name,
+      format: r.format,
+      content: r.content,
+      version: r.version,
+      updatedAt: r.updated_at,
+      updatedBy: r.updated_by,
+    }));
+  }
+
+  getApiSpec(id: string) {
+    const r = this.db
+      .prepare(
+        `SELECT id, workspace_id, name, format, content, version, updated_at, updated_by
+         FROM api_specs WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          workspace_id: string;
+          name: string;
+          format: 'yaml' | 'json';
+          content: string;
+          version: number;
+          updated_at: string;
+          updated_by: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      id: r.id,
+      workspaceId: r.workspace_id,
+      name: r.name,
+      format: r.format,
+      content: r.content,
+      version: r.version,
+      updatedAt: r.updated_at,
+      updatedBy: r.updated_by,
+    };
+  }
+
+  upsertApiSpec(spec: {
+    id: string;
+    workspaceId: string;
+    name: string;
+    format: 'yaml' | 'json';
+    content: string;
+    version: number;
+    updatedAt: string;
+    updatedBy: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO api_specs (id, workspace_id, name, format, content, version, updated_at, updated_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           format = excluded.format,
+           content = excluded.content,
+           version = excluded.version,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+      )
+      .run(
+        spec.id,
+        spec.workspaceId,
+        spec.name,
+        spec.format,
+        spec.content,
+        spec.version,
+        spec.updatedAt,
+        spec.updatedBy,
+      );
+    return spec;
+  }
+
+  deleteApiSpec(id: string): boolean {
+    return this.db.prepare('DELETE FROM api_specs WHERE id = ?').run(id).changes > 0;
+  }
+
+  // --- P8-04: Org SSO / SCIM ---
+  getOrgSsoScim(organisationId: string): Record<string, unknown> | null {
+    const row = this.db
+      .prepare('SELECT config_json FROM org_sso_scim WHERE organisation_id = ?')
+      .get(organisationId) as { config_json: string } | undefined;
+    return row ? (JSON.parse(row.config_json) as Record<string, unknown>) : null;
+  }
+
+  findOrgByScimToken(token: string): { organisationId: string; config: Record<string, unknown> } | null {
+    const rows = this.db
+      .prepare('SELECT organisation_id, config_json FROM org_sso_scim')
+      .all() as Array<{ organisation_id: string; config_json: string }>;
+    for (const r of rows) {
+      const cfg = JSON.parse(r.config_json) as Record<string, unknown>;
+      if (cfg.scimEnabled && cfg.scimBearerToken && cfg.scimBearerToken === token) {
+        return { organisationId: r.organisation_id, config: cfg };
+      }
+    }
+    return null;
+  }
+
+  upsertOrgSsoScim(organisationId: string, config: Record<string, unknown>): void {
+    this.db
+      .prepare(
+        `INSERT INTO org_sso_scim (organisation_id, config_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(organisation_id) DO UPDATE SET
+           config_json = excluded.config_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(organisationId, JSON.stringify(config), new Date().toISOString());
+  }
+
+  listScimGroups(organisationId: string): Array<{
+    id: string;
+    organisationId: string;
+    displayName: string;
+    role: string;
+    memberUserIds: string[];
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        'SELECT id, organisation_id, display_name, role, member_user_ids_json, created_at FROM scim_groups WHERE organisation_id = ? ORDER BY created_at ASC',
+      )
+      .all(organisationId) as Array<{
+      id: string;
+      organisation_id: string;
+      display_name: string;
+      role: string;
+      member_user_ids_json: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      organisationId: r.organisation_id,
+      displayName: r.display_name,
+      role: r.role,
+      memberUserIds: JSON.parse(r.member_user_ids_json) as string[],
+      createdAt: r.created_at,
+    }));
+  }
+
+  upsertScimGroup(group: {
+    id: string;
+    organisationId: string;
+    displayName: string;
+    role: string;
+    memberUserIds: string[];
+    createdAt: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO scim_groups (id, organisation_id, display_name, role, member_user_ids_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           display_name = excluded.display_name,
+           role = excluded.role,
+           member_user_ids_json = excluded.member_user_ids_json`,
+      )
+      .run(
+        group.id,
+        group.organisationId,
+        group.displayName,
+        group.role,
+        JSON.stringify(group.memberUserIds),
+        group.createdAt,
+      );
+    return group;
+  }
+
+  deleteScimGroup(organisationId: string, id: string): boolean {
+    return (
+      this.db
+        .prepare('DELETE FROM scim_groups WHERE id = ? AND organisation_id = ?')
+        .run(id, organisationId).changes > 0
+    );
+  }
+
+  // --- P8-05: Git Connections ---
+  listGitConnections(workspaceId: string) {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, collection_id, provider, repo_url, branch, file_path, token, last_synced_at, last_commit_sha, last_synced_content, created_at
+         FROM git_connections WHERE workspace_id = ? ORDER BY created_at DESC`,
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      workspace_id: string;
+      collection_id: string;
+      provider: 'github' | 'gitlab' | 'bitbucket';
+      repo_url: string;
+      branch: string;
+      file_path: string;
+      token: string;
+      last_synced_at: string | null;
+      last_commit_sha: string | null;
+      last_synced_content: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      collectionId: r.collection_id,
+      provider: r.provider,
+      repoUrl: r.repo_url,
+      branch: r.branch,
+      filePath: r.file_path,
+      hasToken: Boolean(r.token),
+      token: r.token,
+      lastSyncedAt: r.last_synced_at,
+      lastCommitSha: r.last_commit_sha,
+      lastSyncedContent: r.last_synced_content,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getGitConnection(id: string) {
+    const r = this.db
+      .prepare(
+        `SELECT id, workspace_id, collection_id, provider, repo_url, branch, file_path, token, last_synced_at, last_commit_sha, last_synced_content, created_at
+         FROM git_connections WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          workspace_id: string;
+          collection_id: string;
+          provider: 'github' | 'gitlab' | 'bitbucket';
+          repo_url: string;
+          branch: string;
+          file_path: string;
+          token: string;
+          last_synced_at: string | null;
+          last_commit_sha: string | null;
+          last_synced_content: string | null;
+          created_at: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      id: r.id,
+      workspaceId: r.workspace_id,
+      collectionId: r.collection_id,
+      provider: r.provider,
+      repoUrl: r.repo_url,
+      branch: r.branch,
+      filePath: r.file_path,
+      token: r.token,
+      lastSyncedAt: r.last_synced_at,
+      lastCommitSha: r.last_commit_sha,
+      lastSyncedContent: r.last_synced_content,
+      createdAt: r.created_at,
+    };
+  }
+
+  upsertGitConnection(conn: {
+    id: string;
+    workspaceId: string;
+    collectionId: string;
+    provider: 'github' | 'gitlab' | 'bitbucket';
+    repoUrl: string;
+    branch: string;
+    filePath: string;
+    token: string;
+    lastSyncedAt?: string | null;
+    lastCommitSha?: string | null;
+    lastSyncedContent?: string | null;
+    createdAt: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO git_connections (id, workspace_id, collection_id, provider, repo_url, branch, file_path, token, last_synced_at, last_commit_sha, last_synced_content, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           branch = excluded.branch,
+           file_path = excluded.file_path,
+           token = excluded.token,
+           last_synced_at = excluded.last_synced_at,
+           last_commit_sha = excluded.last_commit_sha,
+           last_synced_content = excluded.last_synced_content`,
+      )
+      .run(
+        conn.id,
+        conn.workspaceId,
+        conn.collectionId,
+        conn.provider,
+        conn.repoUrl,
+        conn.branch,
+        conn.filePath,
+        conn.token,
+        conn.lastSyncedAt ?? null,
+        conn.lastCommitSha ?? null,
+        conn.lastSyncedContent ?? null,
+        conn.createdAt,
+      );
+    return conn;
+  }
+
+  deleteGitConnection(id: string): boolean {
+    return this.db.prepare('DELETE FROM git_connections WHERE id = ?').run(id).changes > 0;
+  }
+
+  // --- P8-06: Distributed Runner Nodes ---
+  listRunnerNodes(workspaceId: string) {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, name, region, endpoint_url, status, max_vus, last_heartbeat_at, capabilities_json, created_at
+         FROM runner_nodes WHERE workspace_id = ? ORDER BY created_at DESC`,
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      workspace_id: string;
+      name: string;
+      region: string;
+      endpoint_url: string;
+      status: string;
+      max_vus: number;
+      last_heartbeat_at: string;
+      capabilities_json: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      name: r.name,
+      region: r.region,
+      endpointUrl: r.endpoint_url,
+      status: r.status,
+      maxVUs: r.max_vus,
+      lastHeartbeatAt: r.last_heartbeat_at,
+      capabilities: JSON.parse(r.capabilities_json) as Record<string, unknown>,
+      createdAt: r.created_at,
+    }));
+  }
+
+  upsertRunnerNode(node: {
+    id: string;
+    workspaceId: string;
+    name: string;
+    region: string;
+    endpointUrl: string;
+    status: string;
+    maxVUs: number;
+    lastHeartbeatAt: string;
+    capabilities?: Record<string, unknown>;
+    createdAt: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO runner_nodes (id, workspace_id, name, region, endpoint_url, status, max_vus, last_heartbeat_at, capabilities_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           region = excluded.region,
+           endpoint_url = excluded.endpoint_url,
+           status = excluded.status,
+           max_vus = excluded.max_vus,
+           last_heartbeat_at = excluded.last_heartbeat_at,
+           capabilities_json = excluded.capabilities_json`,
+      )
+      .run(
+        node.id,
+        node.workspaceId,
+        node.name,
+        node.region,
+        node.endpointUrl,
+        node.status,
+        node.maxVUs,
+        node.lastHeartbeatAt,
+        JSON.stringify(node.capabilities ?? {}),
+        node.createdAt,
+      );
+    return node;
+  }
+
+  deleteRunnerNode(id: string): boolean {
+    return this.db.prepare('DELETE FROM runner_nodes WHERE id = ?').run(id).changes > 0;
+  }
+
+  // --- P8-08: Per-Domain Client Certificates ---
+  listClientCertificates(workspaceId: string) {
+    const rows = this.db
+      .prepare(
+        `SELECT id, workspace_id, host_pattern, cert_pem, key_pem, ca_pem, pfx_base64, passphrase, enabled, created_at
+         FROM client_certificates WHERE workspace_id = ? ORDER BY created_at DESC`,
+      )
+      .all(workspaceId) as Array<{
+      id: string;
+      workspace_id: string;
+      host_pattern: string;
+      cert_pem: string | null;
+      key_pem: string | null;
+      ca_pem: string | null;
+      pfx_base64: string | null;
+      passphrase: string | null;
+      enabled: number;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      hostPattern: r.host_pattern,
+      certPem: r.cert_pem ?? undefined,
+      keyPem: r.key_pem ?? undefined,
+      caPem: r.ca_pem ?? undefined,
+      pfxBase64: r.pfx_base64 ?? undefined,
+      passphrase: r.passphrase ?? undefined,
+      enabled: Boolean(r.enabled),
+      createdAt: r.created_at,
+    }));
+  }
+
+  upsertClientCertificate(cert: {
+    id: string;
+    workspaceId: string;
+    hostPattern: string;
+    certPem?: string;
+    keyPem?: string;
+    caPem?: string;
+    pfxBase64?: string;
+    passphrase?: string;
+    enabled: boolean;
+    createdAt: string;
+  }) {
+    this.db
+      .prepare(
+        `INSERT INTO client_certificates (id, workspace_id, host_pattern, cert_pem, key_pem, ca_pem, pfx_base64, passphrase, enabled, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           host_pattern = excluded.host_pattern,
+           cert_pem = excluded.cert_pem,
+           key_pem = excluded.key_pem,
+           ca_pem = excluded.ca_pem,
+           pfx_base64 = excluded.pfx_base64,
+           passphrase = excluded.passphrase,
+           enabled = excluded.enabled`,
+      )
+      .run(
+        cert.id,
+        cert.workspaceId,
+        cert.hostPattern,
+        cert.certPem ?? null,
+        cert.keyPem ?? null,
+        cert.caPem ?? null,
+        cert.pfxBase64 ?? null,
+        cert.passphrase ?? null,
+        cert.enabled ? 1 : 0,
+        cert.createdAt,
+      );
+    return cert;
+  }
+
+  deleteClientCertificate(id: string): boolean {
+    return this.db.prepare('DELETE FROM client_certificates WHERE id = ?').run(id).changes > 0;
+  }
+
+  // --- P8-09: Org Governance Policies ---
+  getOrgGovernancePolicy(organisationId: string): {
+    requireAuth: boolean;
+    requireDescriptions: boolean;
+    requireHttps: boolean;
+    namingConvention: 'any' | 'kebab-case' | 'Title Case';
+    minScore: number;
+    updatedAt?: string;
+  } {
+    const row = this.db
+      .prepare('SELECT policy_json, updated_at FROM org_governance_policies WHERE organisation_id = ?')
+      .get(organisationId) as { policy_json: string; updated_at: string } | undefined;
+    if (!row) {
+      return {
+        requireAuth: true,
+        requireDescriptions: true,
+        requireHttps: true,
+        namingConvention: 'any',
+        minScore: 75,
+      };
+    }
+    return {
+      ...(JSON.parse(row.policy_json) as {
+        requireAuth: boolean;
+        requireDescriptions: boolean;
+        requireHttps: boolean;
+        namingConvention: 'any' | 'kebab-case' | 'Title Case';
+        minScore: number;
+      }),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  upsertOrgGovernancePolicy(
+    organisationId: string,
+    policy: {
+      requireAuth: boolean;
+      requireDescriptions: boolean;
+      requireHttps: boolean;
+      namingConvention: 'any' | 'kebab-case' | 'Title Case';
+      minScore: number;
+    },
+  ) {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO org_governance_policies (organisation_id, policy_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(organisation_id) DO UPDATE SET
+           policy_json = excluded.policy_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(organisationId, JSON.stringify(policy), updatedAt);
+    return { ...policy, updatedAt };
+  }
+}

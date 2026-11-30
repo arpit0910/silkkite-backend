@@ -1,0 +1,182 @@
+// Postpecker Control Plane — PostgreSQL Prisma Schema
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  EDITOR
+  TESTER
+  VIEWER
+}
+
+model User {
+  id           String       @id @default(uuid())
+  subject      String       @unique
+  email        String       @unique
+  displayName  String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  memberships  Membership[]
+}
+
+model Organisation {
+  id          String       @id @default(uuid())
+  name        String
+  slug        String       @unique
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  memberships Membership[]
+  projects    Project[]
+  workspaces  Workspace[]
+  auditLogs   AuditLog[]
+}
+
+model Membership {
+  id             String       @id @default(uuid())
+  organisationId String
+  userId         String
+  role           Role
+  createdAt      DateTime     @default(now())
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organisationId, userId])
+  @@index([organisationId])
+}
+
+model Project {
+  id             String       @id @default(uuid())
+  organisationId String
+  name           String
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  workspaces     Workspace[]
+
+  @@index([organisationId])
+}
+
+model Workspace {
+  id             String       @id @default(uuid())
+  organisationId String
+  projectId      String
+  name           String
+  visibility     String       @default("private")
+  defaultAuth    Json
+  revision       Int          @default(1)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  project        Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  collections    Collection[]
+  environments   Environment[]
+
+  @@index([organisationId])
+}
+
+model Collection {
+  id             String    @id @default(uuid())
+  organisationId String
+  workspaceId    String
+  name           String
+  description    String    @default("")
+  configJson     Json
+  sortOrder      Int       @default(0)
+  revision       Int       @default(1)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  folders        Folder[]
+  requests       Request[]
+
+  @@index([organisationId, workspaceId])
+}
+
+model Folder {
+  id             String     @id @default(uuid())
+  organisationId String
+  workspaceId    String
+  collectionId   String
+  parentFolderId String?
+  name           String
+  configJson     Json
+  sortOrder      Int        @default(0)
+  revision       Int        @default(1)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  collection     Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId, collectionId])
+}
+
+model Request {
+  id             String     @id @default(uuid())
+  organisationId String
+  workspaceId    String
+  collectionId   String
+  folderId       String?
+  name           String
+  protocol       String     @default("http")
+  method         String     @default("GET")
+  urlTemplate    String     @default("")
+  configJson     Json
+  sortOrder      Int        @default(0)
+  revision       Int        @default(1)
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  collection     Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId, collectionId])
+}
+
+model Environment {
+  id             String    @id @default(uuid())
+  organisationId String
+  workspaceId    String
+  name           String
+  variablesJson  Json
+  isActive       Boolean   @default(false)
+  revision       Int       @default(1)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId, workspaceId])
+}
+
+model SyncEvent {
+  sequence       Int      @id @default(autoincrement())
+  organisationId String
+  workspaceId    String
+  entityType     String
+  entityId       String
+  action         String
+  revision       Int
+  payloadJson    Json
+  idempotencyKey String   @unique
+  actorId        String
+  createdAt      DateTime @default(now())
+
+  @@index([organisationId, workspaceId, sequence])
+}
+
+model AuditLog {
+  id             String       @id @default(uuid())
+  organisationId String
+  actorId        String
+  action         String
+  resourceType   String
+  resourceId     String
+  metadataJson   Json
+  createdAt      DateTime     @default(now())
+  organisation   Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+
+  @@index([organisationId, createdAt])
+}

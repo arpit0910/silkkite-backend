@@ -1,0 +1,50 @@
+{
+  "name": "silkkite-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.16.1",
+  "main": "./dist/main.js",
+  "bin": {
+    "postpecker": "./dist/cli-run.js"
+  },
+  "scripts": {
+    "dev": "tsx watch --env-file=.env src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src",
+    "test": "vitest run",
+    "test:e2e": "vitest run src/**/*.e2e.test.ts",
+    "db:migrate": "node dist/cli-migrate.js",
+    "db:seed": "node dist/cli-seed.js",
+    "cli:run": "node dist/cli-run.js"
+  },
+  "dependencies": {
+    "@nestjs/common": "^11.0.11",
+    "@nestjs/core": "^11.0.11",
+    "@nestjs/platform-express": "^11.0.11",
+    "@nestjs/platform-socket.io": "^11.2.11",
+    "@nestjs/swagger": "^11.0.7",
+    "@nestjs/websockets": "^11.2.11",
+    "commander": "^15.1.0",
+    "express": "^5.0.1",
+    "jose": "^6.2.18",
+    "quickjs-emscripten": "^0.32.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2",
+    "socket.io": "^4.8.4",
+    "undici": "^7.5.0",
+    "yaml": "^2.9.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.22.0",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.10",
+    "eslint": "^9.22.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "typescript-eslint": "^8.26.1",
+    "vitest": "^3.0.9"
+  }
+}
