@@ -216,12 +216,17 @@ export async function runCollection(params: {
   };
 }
 
+export type LoadTestProfile = 'steady' | 'burst-spam' | 'spike' | 'ramp-up';
+
 export interface LoadTestSummary {
   runId: string;
+  profile: LoadTestProfile;
   virtualUsers: number;
   totalRequests: number;
   passedRequests: number;
   failedRequests: number;
+  rateLimitedCount: number;
+  statusBreakdown: Record<string, number>;
   durationMs: number;
   rps: number;
   latencyMs: { min: number; avg: number; p50: number; p95: number; p99: number; max: number };
@@ -235,6 +240,21 @@ function percentile(sorted: number[], p: number): number {
   return Math.round(sorted[idx]!);
 }
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function runLoadTest(params: {
   runId: string;
   requests: RequestDefinition[];
@@ -243,25 +263,49 @@ export async function runLoadTest(params: {
   collectionAuth?: AuthConfig;
   virtualUsers: number;
   iterationsPerVu: number;
+  profile?: LoadTestProfile;
+  thinkTimeMs?: number;
+  maxRequests?: number;
   maxP95Ms?: number;
   minPassRate?: number;
   signal?: AbortSignal;
   allowUrlHost?: (url: URL) => Promise<void> | void;
 }): Promise<LoadTestSummary> {
+  const profile: LoadTestProfile = params.profile ?? 'steady';
   const vus = Math.min(Math.max(1, params.virtualUsers), 50);
   const iters = Math.min(Math.max(1, params.iterationsPerVu), 100);
+  const thinkTimeMs = profile === 'burst-spam' ? 0 : Math.min(Math.max(0, params.thinkTimeMs ?? 0), 10_000);
+  const maxRequests =
+    params.maxRequests !== undefined ? Math.min(Math.max(1, params.maxRequests), 5000) : undefined;
   const startMs = performance.now();
   const latencies: number[] = [];
+  const statusBreakdown: Record<string, number> = {};
   let passedRequests = 0;
   let failedRequests = 0;
+  let rateLimitedCount = 0;
+  let dispatchedRequests = 0;
+
+  const rampWindowMs = profile === 'ramp-up' ? Math.min(2000, vus * 40) : 0;
+  const spikeBaselineVUs = Math.max(1, Math.floor(vus / 3));
+  const spikeDelayMs = profile === 'spike' ? Math.min(1200, Math.max(150, iters * 40)) : 0;
 
   await Promise.all(
     Array.from({ length: vus }, async (_, vuIdx) => {
+      if (profile === 'ramp-up' && vus > 1 && vuIdx > 0) {
+        await sleep(Math.round((vuIdx / (vus - 1)) * rampWindowMs), params.signal);
+      } else if (profile === 'spike' && vuIdx >= spikeBaselineVUs) {
+        await sleep(spikeDelayMs, params.signal);
+      }
+
       const cookieJar = new CookieJar();
       for (let i = 0; i < iters; i += 1) {
         if (params.signal?.aborted) break;
         for (let r = 0; r < params.requests.length; r += 1) {
           if (params.signal?.aborted) break;
+          if (maxRequests !== undefined) {
+            if (dispatchedRequests >= maxRequests) return;
+            dispatchedRequests += 1;
+          }
           const req = params.requests[r]!;
           const result = await prepareAndExecuteHttpRequest({
             runId: `${params.runId}-vu${vuIdx + 1}-i${i + 1}-r${r + 1}`,
@@ -275,11 +319,19 @@ export async function runLoadTest(params: {
             allowUrlHost: params.allowUrlHost,
           });
           latencies.push(result.timings.totalMs);
+          const statusKey = result.statusCode ? String(result.statusCode) : 'error';
+          statusBreakdown[statusKey] = (statusBreakdown[statusKey] ?? 0) + 1;
+          if (result.statusCode === 429) {
+            rateLimitedCount += 1;
+          }
           if (result.status === 'completed' && result.assertions.every((a) => a.passed)) {
             passedRequests += 1;
           } else {
             failedRequests += 1;
           }
+        }
+        if (thinkTimeMs > 0 && i + 1 < iters) {
+          await sleep(thinkTimeMs, params.signal);
         }
       }
     }),
@@ -308,10 +360,13 @@ export async function runLoadTest(params: {
 
   return {
     runId: params.runId,
+    profile,
     virtualUsers: vus,
     totalRequests,
     passedRequests,
     failedRequests,
+    rateLimitedCount,
+    statusBreakdown,
     durationMs,
     rps: Number(((totalRequests / durationMs) * 1000).toFixed(2)),
     latencyMs,

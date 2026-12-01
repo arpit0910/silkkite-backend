@@ -1563,5 +1563,38 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
     expect(autoEnv).toBeDefined();
     expect(autoEnv?.variables.some((v) => v.key === 'base_url' && v.value === 'https://autoenv.example.com')).toBe(true);
     expect(autoEnv?.variables.some((v) => v.key === 'dynamic_tok')).toBe(true);
+
+    // Production security enforcement: no anonymous local-owner fallback & no dev-login
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const unauthWorkspaces = await fetch(`${apiBaseUrl}/workspaces`);
+      expect(unauthWorkspaces.status).toBe(401);
+
+      const prodDevLogin = await fetch(`${apiBaseUrl}/auth/dev-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'OWNER' }),
+      });
+      expect(prodDevLogin.status).toBe(403);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // Burst-spam load test endpoint verification
+    const spamLoadRes = await fetch(`${apiBaseUrl}/collections/${synced.collection.id}/load-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminRes.accessToken}` },
+      body: JSON.stringify({
+        virtualUsers: 2,
+        iterationsPerVu: 3,
+        profile: 'burst-spam',
+        maxRequests: 2,
+      }),
+    }).then((r) => r.json() as Promise<{ profile: string; totalRequests: number; rateLimitedCount: number; statusBreakdown: Record<string, number> }>);
+    expect(spamLoadRes.profile).toBe('burst-spam');
+    expect(spamLoadRes.totalRequests).toBe(2);
+    expect(typeof spamLoadRes.rateLimitedCount).toBe('number');
+    expect(spamLoadRes.statusBreakdown).toBeDefined();
   });
 });

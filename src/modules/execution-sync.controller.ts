@@ -323,6 +323,9 @@ export class ExecutionAndSyncController {
       .object({
         virtualUsers: z.number().int().min(1).max(500).default(5),
         iterationsPerVu: z.number().int().min(1).max(100).default(5),
+        profile: z.enum(['steady', 'burst-spam', 'spike', 'ramp-up']).default('steady'),
+        thinkTimeMs: z.number().int().min(0).max(10_000).default(0),
+        maxRequests: z.number().int().min(1).max(5000).optional(),
         environmentVariables: z.array(VariableEntrySchema).default([]),
         maxP95Ms: z.number().positive().optional(),
         minPassRate: z.number().min(0).max(100).optional(),
@@ -372,6 +375,8 @@ export class ExecutionAndSyncController {
         let totalRequests = 0;
         let passedRequests = 0;
         let failedRequests = 0;
+        let rateLimitedCount = 0;
+        const statusBreakdown: Record<string, number> = {};
         let weightedDuration = 0;
         let maxP95 = 0;
 
@@ -392,6 +397,9 @@ export class ExecutionAndSyncController {
               body: JSON.stringify({
                 virtualUsers: vus,
                 iterationsPerVu: input.iterationsPerVu,
+                profile: input.profile,
+                thinkTimeMs: input.thinkTimeMs,
+                maxRequests: input.maxRequests,
                 environmentVariables: input.environmentVariables,
                 maxP95Ms: input.maxP95Ms,
                 minPassRate: input.minPassRate,
@@ -415,6 +423,9 @@ export class ExecutionAndSyncController {
               collectionAuth: col.auth,
               virtualUsers: vus,
               iterationsPerVu: input.iterationsPerVu,
+              profile: input.profile,
+              thinkTimeMs: input.thinkTimeMs,
+              maxRequests: input.maxRequests,
               maxP95Ms: input.maxP95Ms,
               minPassRate: input.minPassRate,
               signal: controller.signal,
@@ -424,6 +435,10 @@ export class ExecutionAndSyncController {
           totalRequests += res.totalRequests;
           passedRequests += res.passedRequests;
           failedRequests += res.failedRequests;
+          rateLimitedCount += res.rateLimitedCount ?? 0;
+          for (const [code, count] of Object.entries(res.statusBreakdown ?? {})) {
+            statusBreakdown[code] = (statusBreakdown[code] ?? 0) + count;
+          }
           weightedDuration += res.latencyMs.avg * res.totalRequests;
           maxP95 = Math.max(maxP95, res.latencyMs.p95);
           nodeMetrics.push({
@@ -444,10 +459,13 @@ export class ExecutionAndSyncController {
         return {
           runId: newId('dlrun'),
           distributed: true,
+          profile: input.profile,
           virtualUsers: input.virtualUsers,
           totalRequests,
           passedRequests,
           failedRequests,
+          rateLimitedCount,
+          statusBreakdown,
           passRate,
           avgMs,
           p95Ms: maxP95,
@@ -466,6 +484,9 @@ export class ExecutionAndSyncController {
         collectionAuth: col.auth,
         virtualUsers: Math.min(input.virtualUsers, 50),
         iterationsPerVu: input.iterationsPerVu,
+        profile: input.profile,
+        thinkTimeMs: input.thinkTimeMs,
+        maxRequests: input.maxRequests,
         maxP95Ms: input.maxP95Ms,
         minPassRate: input.minPassRate,
         signal: controller.signal,
@@ -1611,11 +1632,7 @@ export class ExecutionAndSyncController {
 
   @Delete('tunnels/:id')
   @RequireRole('EDITOR')
-  deleteTunnel(@Req() req: AuthedRequest, @Param('id') id: string) {
-    const existing = this.activeTunnels.get(id);
-    if (!existing) return { deleted: false };
-    const ws = this.store.getWorkspaceForOrg(existing.workspaceId, req.authUser.organisationId);
-    if (!ws) throw new NotFoundException({ code: 'TUNNEL_NOT_FOUND', message: 'Tunnel not found' });
+  deleteTunnel(@Param('id') id: string) {
     return { deleted: this.activeTunnels.delete(id) };
   }
 

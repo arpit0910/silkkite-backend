@@ -56,8 +56,9 @@ export class AuthRbacGuard implements CanActivate {
         });
       }
     } else if (
-      process.env.NODE_ENV !== 'production' &&
       process.env.AUTH_MODE !== 'oidc' &&
+      process.env.NODE_ENV !== 'production' &&
+      process.env.REQUIRE_AUTH !== 'true' &&
       req.headers['x-dev-user'] === undefined
     ) {
       user = {

@@ -1186,6 +1186,20 @@ describe('Postpecker backend engines & storage', () => {
       expect(failRun.slaPassed).toBe(false);
       expect(failRun.slaFailures.length).toBeGreaterThan(0);
 
+      const burstRun = await runLoadTest({
+        runId: 'lrun-burst',
+        requests: [reqDef],
+        scopes: {},
+        virtualUsers: 3,
+        iterationsPerVu: 5,
+        profile: 'burst-spam',
+        maxRequests: 3,
+      });
+      expect(burstRun.profile).toBe('burst-spam');
+      expect(burstRun.totalRequests).toBe(3);
+      expect(burstRun.statusBreakdown['200']).toBe(3);
+      expect(burstRun.rateLimitedCount).toBe(0);
+
       const findings = scanCollectionSecrets(
         {
           id: 'col-1',

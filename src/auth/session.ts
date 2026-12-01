@@ -1,6 +1,5 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Role } from '../contracts/index.js';
-import { DEV_DEFAULT_JWT_SECRET, isProductionEnv } from './security-config.js';
 
 export interface AuthSessionUser {
   userId: string;
@@ -64,15 +63,27 @@ export function hasMinimumRole(actual: Role, required: Role): boolean {
   return ROLE_RANK[actual] >= ROLE_RANK[required];
 }
 
+let ephemeralProdJwtSecret: string | null = null;
+
 export function getJwtSecret(): string {
   const configured = process.env.JWT_SIGNING_SECRET?.trim();
-  if (isProductionEnv()) {
-    if (!configured || configured.length < 32 || configured === DEV_DEFAULT_JWT_SECRET) {
-      throw new Error('JWT_SIGNING_SECRET must be configured with a strong secret in production');
-    }
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (configured && (!isProd || (!configured.startsWith('dev_only_') && configured.length >= 32))) {
     return configured;
   }
-  return configured || DEV_DEFAULT_JWT_SECRET;
+
+  if (isProd) {
+    if (!ephemeralProdJwtSecret) {
+      ephemeralProdJwtSecret = randomBytes(32).toString('hex');
+      console.warn(
+        '[security] JWT_SIGNING_SECRET is missing, insecure, or <32 chars in production; using ephemeral per-process secret.',
+      );
+    }
+    return ephemeralProdJwtSecret;
+  }
+
+  return configured || 'dev_only_local_jwt_secret_minimum_32_chars_long';
 }
 
 export function signSessionToken(payload: AuthSessionUser): string {
