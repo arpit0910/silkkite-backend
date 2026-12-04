@@ -7,7 +7,10 @@ var __decorate = (this && this.__decorate) || function (decorators, target, key,
 var __metadata = (this && this.__metadata) || function (k, v) {
     if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
 };
-import { Injectable } from '@nestjs/common';
+var __param = (this && this.__param) || function (paramIndex, decorator) {
+    return function (target, key) { decorator(target, key, paramIndex); }
+};
+import { Injectable, Optional } from '@nestjs/common';
 import { SqliteStorage } from './sqlite-storage.js';
 let ControlPlaneStore = class ControlPlaneStore {
     sqlite;
@@ -184,6 +187,7 @@ let ControlPlaneStore = class ControlPlaneStore {
 };
 ControlPlaneStore = __decorate([
     Injectable(),
+    __param(0, Optional()),
     __metadata("design:paramtypes", [String])
 ], ControlPlaneStore);
 export { ControlPlaneStore };

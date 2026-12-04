@@ -11,7 +11,7 @@ import { ControlPlaneStore } from './storage/control-plane-store.js';
 @Module({
   controllers: [IdentityController, WorkspaceController, ExecutionAndSyncController],
   providers: [
-    ControlPlaneStore,
+    { provide: ControlPlaneStore, useFactory: () => new ControlPlaneStore() },
     SyncGateway,
     { provide: APP_GUARD, useClass: AuthRbacGuard },
     { provide: APP_FILTER, useClass: ApiExceptionFilter },

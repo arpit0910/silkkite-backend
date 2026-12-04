@@ -1,4 +1,4 @@
-import { Injectable, type OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Optional, type OnModuleDestroy } from '@nestjs/common';
 import type {
   Collection,
   Environment,
@@ -27,7 +27,7 @@ export class ControlPlaneStore implements OnModuleDestroy {
   private readonly syncListeners = new Set<(event: SyncEventRecord) => void>();
   private syncSequence = 0;
 
-  constructor(dbPath?: string) {
+  constructor(@Optional() dbPath?: string) {
     const resolvedPath =
       dbPath ?? process.env.SQLITE_DB_PATH ?? './.postpecker-data/postpecker.sqlite';
     this.sqlite = new SqliteStorage(resolvedPath);
