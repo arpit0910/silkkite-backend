@@ -348,6 +348,34 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
       );
     `,
   },
+  {
+    version: 8,
+    name: 'single_device_sessions_and_personal_access_tokens',
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        user_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        device_label TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_access_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        organisation_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        token_prefix TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        scopes_json TEXT NOT NULL,
+        expires_at TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_pat_user_org ON personal_access_tokens(user_id, organisation_id);
+      CREATE INDEX IF NOT EXISTS idx_pat_hash ON personal_access_tokens(token_hash);
+    `,
+  },
 ];
 
 export class ConflictError extends Error {
@@ -2108,5 +2136,159 @@ export class SqliteStorage {
       )
       .run(organisationId, JSON.stringify(policy), updatedAt);
     return { ...policy, updatedAt };
+  }
+
+  findUserById(userId: string): { id: string; email: string; displayName: string; createdAt: string } | null {
+    const row = this.db
+      .prepare('SELECT id, email, display_name, created_at FROM users WHERE id = ?')
+      .get(userId) as
+      | { id: string; email: string; display_name: string; created_at: string }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email,
+      displayName: row.display_name,
+      createdAt: row.created_at,
+    };
+  }
+
+  setActiveSession(userId: string, sessionId: string, deviceLabel?: string): void {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO user_sessions (user_id, session_id, device_label, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           session_id = excluded.session_id,
+           device_label = excluded.device_label,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, sessionId, deviceLabel ?? null, updatedAt);
+  }
+
+  getActiveSession(userId: string): { sessionId: string; deviceLabel: string | null; updatedAt: string } | null {
+    const row = this.db
+      .prepare('SELECT session_id, device_label, updated_at FROM user_sessions WHERE user_id = ?')
+      .get(userId) as { session_id: string; device_label: string | null; updated_at: string } | undefined;
+    if (!row) return null;
+    return {
+      sessionId: row.session_id,
+      deviceLabel: row.device_label,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  clearActiveSession(userId: string): void {
+    this.db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+  }
+
+  createPersonalAccessToken(pat: {
+    id: string;
+    userId: string;
+    organisationId: string;
+    name: string;
+    tokenPrefix: string;
+    tokenHash: string;
+    scopes: string[];
+    expiresAt: string | null;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO personal_access_tokens (id, user_id, organisation_id, name, token_prefix, token_hash, scopes_json, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        pat.id,
+        pat.userId,
+        pat.organisationId,
+        pat.name,
+        pat.tokenPrefix,
+        pat.tokenHash,
+        JSON.stringify(pat.scopes),
+        pat.expiresAt,
+        pat.createdAt,
+      );
+  }
+
+  listPersonalAccessTokens(userId: string, organisationId: string): Array<{
+    id: string;
+    name: string;
+    tokenPrefix: string;
+    scopes: string[];
+    expiresAt: string | null;
+    lastUsedAt: string | null;
+    createdAt: string;
+    revokedAt: string | null;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, token_prefix, scopes_json, expires_at, last_used_at, created_at, revoked_at
+         FROM personal_access_tokens
+         WHERE user_id = ? AND organisation_id = ?
+         ORDER BY created_at DESC`,
+      )
+      .all(userId, organisationId) as Array<{
+      id: string;
+      name: string;
+      token_prefix: string;
+      scopes_json: string;
+      expires_at: string | null;
+      last_used_at: string | null;
+      created_at: string;
+      revoked_at: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      tokenPrefix: r.token_prefix,
+      scopes: JSON.parse(r.scopes_json) as string[],
+      expiresAt: r.expires_at,
+      lastUsedAt: r.last_used_at,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+    }));
+  }
+
+  findValidPersonalAccessTokenByHash(
+    tokenHash: string,
+    nowIso: string,
+  ): { id: string; userId: string; organisationId: string; scopes: string[] } | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, user_id, organisation_id, scopes_json, expires_at, revoked_at
+         FROM personal_access_tokens
+         WHERE token_hash = ?`,
+      )
+      .get(tokenHash) as
+      | {
+          id: string;
+          user_id: string;
+          organisation_id: string;
+          scopes_json: string;
+          expires_at: string | null;
+          revoked_at: string | null;
+        }
+      | undefined;
+    if (!row || row.revoked_at) return null;
+    if (row.expires_at && row.expires_at <= nowIso) return null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      organisationId: row.organisation_id,
+      scopes: JSON.parse(row.scopes_json) as string[],
+    };
+  }
+
+  touchPersonalAccessToken(id: string, nowIso: string): void {
+    this.db.prepare('UPDATE personal_access_tokens SET last_used_at = ? WHERE id = ?').run(nowIso, id);
+  }
+
+  revokePersonalAccessToken(id: string, userId: string, nowIso: string): boolean {
+    const res = this.db
+      .prepare('UPDATE personal_access_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL')
+      .run(nowIso, id, userId);
+    return Number(res.changes ?? 0) > 0;
   }
 }

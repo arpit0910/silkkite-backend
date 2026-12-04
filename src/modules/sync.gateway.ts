@@ -96,6 +96,14 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       return;
     }
 
+    if (user.sid && process.env.SINGLE_DEVICE_SESSION !== 'false') {
+      const activeSession = this.store.sqlite.getActiveSession(user.userId);
+      if (!activeSession || activeSession.sessionId !== user.sid) {
+        client.disconnect(true);
+        return;
+      }
+    }
+
     client.data.authUser = user;
   }
 

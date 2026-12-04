@@ -139,7 +139,7 @@ export class IdentityController {
 
   @Public()
   @Post('auth/dev-login')
-  devLogin(@Body() rawBody: unknown) {
+  devLogin(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
     if (process.env.AUTH_MODE === 'oidc' || process.env.NODE_ENV === 'production') {
       throw new ForbiddenException({
         code: 'DEV_LOGIN_DISABLED',
@@ -187,12 +187,15 @@ export class IdentityController {
     }
 
     const effectiveRole = this.store.getMemberRole(orgId, userId) ?? input.role;
+    const sid = newId('ses');
+    this.store.sqlite.setActiveSession(userId, sid, req.headers['user-agent']?.slice(0, 120));
     const token = signSessionToken({
       userId,
       email: input.email,
       displayName,
       organisationId: orgId,
       role: effectiveRole,
+      sid,
     });
 
     return {
@@ -203,7 +206,7 @@ export class IdentityController {
 
   @Public()
   @Post('auth/register')
-  register(@Body() rawBody: unknown) {
+  register(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
     const input = RegisterSchema.parse(rawBody);
     const normalizedEmail = input.email.toLowerCase();
     if (this.store.sqlite.findUserByEmail(normalizedEmail)) {
@@ -241,12 +244,15 @@ export class IdentityController {
       version: 1,
     });
 
+    const sid = newId('ses');
+    this.store.sqlite.setActiveSession(userId, sid, req.headers['user-agent']?.slice(0, 120));
     const accessToken = signSessionToken({
       userId,
       email: normalizedEmail,
       displayName,
       organisationId: orgId,
       role: 'OWNER',
+      sid,
     });
 
     return {
@@ -257,7 +263,7 @@ export class IdentityController {
 
   @Public()
   @Post('auth/login')
-  loginWithPassword(@Body() rawBody: unknown) {
+  loginWithPassword(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
     const input = PasswordLoginSchema.parse(rawBody);
     const user = this.store.sqlite.findUserByEmail(input.email);
     if (!user || !verifyPassword(input.password, user.passwordHash)) {
@@ -288,12 +294,15 @@ export class IdentityController {
       target = { organisationId: orgId, role: 'OWNER' };
     }
 
+    const sid = newId('ses');
+    this.store.sqlite.setActiveSession(user.id, sid, req.headers['user-agent']?.slice(0, 120));
     const accessToken = signSessionToken({
       userId: user.id,
       email: user.email,
       displayName: user.displayName,
       organisationId: target.organisationId,
       role: target.role,
+      sid,
     });
 
     return {
@@ -388,6 +397,7 @@ export class IdentityController {
       displayName: req.authUser.displayName,
       organisationId: org.id,
       role: membership.role,
+      ...(req.authUser.sid ? { sid: req.authUser.sid } : {}),
     });
     return {
       accessToken,
@@ -399,6 +409,72 @@ export class IdentityController {
         role: membership.role,
       },
     };
+  }
+
+  @Post('auth/logout')
+  logout(@Req() req: AuthedRequest) {
+    this.store.sqlite.clearActiveSession(req.authUser.userId);
+    return { ok: true };
+  }
+
+  @Get('auth/tokens')
+  listPersonalAccessTokens(@Req() req: AuthedRequest) {
+    return {
+      items: this.store.sqlite.listPersonalAccessTokens(req.authUser.userId, req.authUser.organisationId),
+    };
+  }
+
+  @Post('auth/tokens')
+  createPersonalAccessToken(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const input = z
+      .object({
+        name: z.string().min(1).max(120),
+        scopes: z.array(z.string().min(1)).default(['runs:execute', 'collections:read']),
+        expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+      })
+      .parse(rawBody ?? {});
+
+    const rawToken = `pp_pat_${randomBytes(24).toString('base64url')}`;
+    const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+    const tokenPrefix = rawToken.slice(0, 14);
+    const createdAt = new Date().toISOString();
+    const expiresAt =
+      input.expiresInDays && input.expiresInDays > 0
+        ? new Date(Date.now() + input.expiresInDays * 24 * 60 * 60 * 1000).toISOString()
+        : null;
+    const id = newId('pat');
+
+    this.store.sqlite.createPersonalAccessToken({
+      id,
+      userId: req.authUser.userId,
+      organisationId: req.authUser.organisationId,
+      name: input.name.trim(),
+      tokenPrefix,
+      tokenHash,
+      scopes: input.scopes,
+      expiresAt,
+      createdAt,
+    });
+
+    return {
+      id,
+      name: input.name.trim(),
+      tokenPrefix,
+      token: rawToken,
+      scopes: input.scopes,
+      expiresAt,
+      createdAt,
+    };
+  }
+
+  @Delete('auth/tokens/:id')
+  revokePersonalAccessToken(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const revoked = this.store.sqlite.revokePersonalAccessToken(
+      id,
+      req.authUser.userId,
+      new Date().toISOString(),
+    );
+    return { revoked };
   }
 
   @Get('me')
@@ -894,12 +970,15 @@ export class IdentityController {
       this.store.sqlite.upsertOrgMember(mem);
     }
 
+    const sid = newId('ses');
+    this.store.sqlite.setActiveSession(user.id, sid, 'saml-sso');
     const token = await signSessionToken({
       userId: user.id,
       email: user.email,
       displayName: user.displayName,
       organisationId: orgId,
       role: resolvedRole,
+      sid,
     });
     return {
       token,

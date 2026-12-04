@@ -7,6 +7,7 @@ export interface AuthSessionUser {
   displayName: string;
   organisationId: string;
   role: Role;
+  sid?: string;
 }
 
 export interface OrganisationRecord {
@@ -115,6 +116,7 @@ export function verifySessionToken(token: string): AuthSessionUser | null {
       displayName: parsed.displayName,
       organisationId: parsed.organisationId,
       role: parsed.role,
+      ...(parsed.sid ? { sid: parsed.sid } : {}),
     };
   } catch {
     return null;

@@ -1265,10 +1265,17 @@ export class ExecutionAndSyncController {
       if (h.enabled && h.key && h.key.toLowerCase() !== 'content-length') res.setHeader(h.key, h.value);
     }
     const interpolated = (ex.body ?? '')
-      .replace(/\{\{\s*\$timestamp\s*\}\}/g, Math.floor(Date.now() / 1000).toString())
-      .replace(/\{\{\s*\$isoTimestamp\s*\}\}/g, new Date().toISOString())
-      .replace(/\{\{\s*\$(?:guid|uuid|randomUUID)\s*\}\}/g, randomBytes(16).toString('hex'))
-      .replace(/\{\{\s*\$randomInt\s*\}\}/g, String(Math.floor(Math.random() * 1001)));
+      .replace(/\{\{\s*\$timestamp\s*\}\}/g, () => Math.floor(Date.now() / 1000).toString())
+      .replace(/\{\{\s*\$isoTimestamp\s*\}\}/g, () => new Date().toISOString())
+      .replace(/\{\{\s*\$(?:guid|uuid|randomUUID)\s*\}\}/g, () => crypto.randomUUID())
+      .replace(/\{\{\s*\$randomInt\s*\}\}/g, () => String(Math.floor(Math.random() * 1001)))
+      .replace(/\{\{\s*\$randomEmail\s*\}\}/g, () => `user.${randomBytes(3).toString('hex')}@example.com`)
+      .replace(/\{\{\s*\$randomBoolean\s*\}\}/g, () => (Math.random() > 0.5 ? 'true' : 'false'))
+      .replace(/\{\{\s*\$randomHexColor\s*\}\}/g, () => `#${randomBytes(3).toString('hex')}`)
+      .replace(/\{\{\s*\$randomName\s*\}\}/g, () => {
+        const names = ['Alice Johnson', 'Bob Smith', 'Carol Lee', 'David Kim', 'Eva Patel'];
+        return names[Math.floor(Math.random() * names.length)]!;
+      });
     this.recordMockLog(workspaceId, req.method, rawPath, ex.statusCode, false);
     res.status(ex.statusCode).send(interpolated);
   }
