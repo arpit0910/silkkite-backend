@@ -1,0 +1,1916 @@
+var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+    var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+    if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+    else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+    return c > 3 && r && Object.defineProperty(target, key, r), r;
+};
+var __metadata = (this && this.__metadata) || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+var __param = (this && this.__param) || function (paramIndex, decorator) {
+    return function (target, key) { decorator(target, key, paramIndex); }
+};
+import { BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
+import YAML from 'yaml';
+import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
+import { z } from 'zod';
+import { RequireRole } from '../auth/auth.guard.js';
+import { newId } from '../auth/session.js';
+import { ControlPlaneStore } from '../storage/control-plane-store.js';
+import { importOpenApi3, lintCollectionGovernance } from '../engines/import-export/openapi.js';
+import { exportOpenApi3Collection, exportPostmanV21Collection, importPostmanCollection, } from '../engines/import-export/index.js';
+import { generateCollectionSdk } from '../engines/sdk-generator/index.js';
+import { buildAwsSigV4Headers, computeSimpleLineDiff, parseGitRepoCoordinates, validateAndOutlineOpenApi, } from '../engines/enterprise-connectors/index.js';
+const CreateWorkspaceBody = z.object({
+    name: z.string().min(1).max(200),
+    visibility: z.enum(['private', 'team', 'organisation']).default('team'),
+});
+let WorkspaceController = class WorkspaceController {
+    store;
+    pullRequests = new Map();
+    catalogEntries = new Map();
+    constructor(store) {
+        this.store = store;
+    }
+    listWorkspaces(req) {
+        return { items: this.store.listWorkspacesForOrg(req.authUser.organisationId) };
+    }
+    createWorkspace(req, rawBody) {
+        const input = CreateWorkspaceBody.parse(rawBody);
+        const ws = WorkspaceSchema.parse({
+            id: newId('ws'),
+            organisationId: req.authUser.organisationId,
+            projectId: `proj-${req.authUser.organisationId}`,
+            name: input.name,
+            visibility: input.visibility,
+            defaultAuth: { type: 'none' },
+            version: 1,
+        });
+        const saved = this.store.sqlite.upsertWorkspace(ws);
+        this.store.workspaceOrgIndex.set(saved.id, saved.organisationId);
+        return saved;
+    }
+    updateWorkspace(req, id, rawBody) {
+        const existing = this.store.getWorkspaceForOrg(id, req.authUser.organisationId);
+        if (!existing) {
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        }
+        const body = (rawBody ?? {});
+        const merged = WorkspaceSchema.parse({
+            ...existing,
+            ...body,
+            id: existing.id,
+            organisationId: existing.organisationId,
+            projectId: existing.projectId,
+            version: existing.version + 1,
+        });
+        const saved = this.store.sqlite.upsertWorkspace(merged);
+        this.store.workspaceOrgIndex.set(saved.id, saved.organisationId);
+        return saved;
+    }
+    listCollections(req, workspaceId) {
+        if (!req.headers.authorization?.startsWith('Bearer ')) {
+            throw new UnauthorizedException({
+                code: 'AUTH_REQUIRED',
+                message: 'Please sign in to access collections',
+            });
+        }
+        const workspaces = this.store.listWorkspacesForOrg(req.authUser.organisationId);
+        const targetWs = workspaceId ? workspaces.find((w) => w.id === workspaceId) : workspaces[0];
+        if (!targetWs) {
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        }
+        const ownCollections = this.store.sqlite.listCollections(targetWs.id);
+        const linkedCollections = this.store.sqlite.listLinkedCollectionsForUser(req.authUser.userId);
+        const seenIds = new Set(ownCollections.map((c) => c.id));
+        const collections = [...ownCollections];
+        for (const c of linkedCollections) {
+            if (!seenIds.has(c.id)) {
+                seenIds.add(c.id);
+                collections.push({ ...c, isJoined: true });
+            }
+        }
+        const folders = collections.flatMap((c) => this.store.sqlite.listFolders(c.id));
+        const requests = collections.flatMap((c) => this.store.sqlite.listRequests(c.id));
+        const examples = requests.flatMap((r) => this.store.sqlite.listExamples(r.id));
+        return { items: collections, folders, requests, examples };
+    }
+    getCollectionCode(req, id) {
+        const owned = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        const linked = !owned && this.store.sqlite.isUserLinkedToCollection(req.authUser.userId, id);
+        if (!owned && !linked) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        }
+        return {
+            collectionId: id,
+            code: this.store.sqlite.getOrCreateCollectionCode(id),
+        };
+    }
+    listJoinedMembers(req, id) {
+        const owned = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!owned) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        }
+        return {
+            items: this.store.sqlite.listCollectionJoinedUsers(id),
+        };
+    }
+    removeJoinedMember(req, id, userId) {
+        const owned = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!owned) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        }
+        const removed = this.store.sqlite.unlinkUserFromCollection(userId, id);
+        return { removed, userId };
+    }
+    joinCollectionByCode(req, rawBody) {
+        const body = z.object({ code: z.string().min(1).max(64) }).parse(rawBody);
+        const col = this.store.sqlite.getCollectionByCode(body.code);
+        if (!col) {
+            throw new NotFoundException({ code: 'COLLECTION_CODE_NOT_FOUND', message: 'Invalid or unknown collection code' });
+        }
+        this.store.sqlite.linkUserToCollection(req.authUser.userId, col.id);
+        this.store.recordAudit({
+            organisationId: req.authUser.organisationId,
+            actorId: req.authUser.userId,
+            action: 'collection.joined_by_code',
+            resourceType: 'collection',
+            resourceId: col.id,
+            metadata: { code: body.code.trim().toUpperCase() },
+        });
+        return {
+            joined: true,
+            collection: col,
+            code: this.store.sqlite.getOrCreateCollectionCode(col.id),
+        };
+    }
+    leaveJoinedCollection(req, id) {
+        const removed = this.store.sqlite.unlinkUserFromCollection(req.authUser.userId, id);
+        if (!removed) {
+            throw new NotFoundException({
+                code: 'COLLECTION_LINK_NOT_FOUND',
+                message: 'Joined collection link not found for this account',
+            });
+        }
+        this.store.recordAudit({
+            organisationId: req.authUser.organisationId,
+            actorId: req.authUser.userId,
+            action: 'collection.left',
+            resourceType: 'collection',
+            resourceId: id,
+            metadata: {},
+        });
+        return { removed: true, id };
+    }
+    mergeCollections(req, rawBody) {
+        const body = z
+            .object({
+            workspaceId: z.string().min(1),
+            collectionIds: z.array(z.string().min(1)).min(2).max(20),
+            name: z.string().min(1).max(200),
+            deleteSources: z.boolean().default(false),
+        })
+            .parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const sourceCols = [];
+        for (const cid of body.collectionIds) {
+            const owned = this.store.getCollectionForOrg(cid, req.authUser.organisationId);
+            const linked = !owned && this.store.sqlite.isUserLinkedToCollection(req.authUser.userId, cid)
+                ? this.store.sqlite.getCollection(cid)
+                : null;
+            const col = owned ?? linked;
+            if (!col) {
+                throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: `Collection "${cid}" not found` });
+            }
+            sourceCols.push(col);
+        }
+        const mergedVarMap = new Map();
+        for (const col of sourceCols) {
+            for (const v of col.variables ?? []) {
+                mergedVarMap.set(v.key, { ...v, id: newId('cvar') });
+            }
+        }
+        const mergedCol = this.store.sqlite.saveCollection({
+            id: newId('col'),
+            workspaceId: ws.id,
+            name: body.name.trim(),
+            description: sourceCols.map((c) => c.description).filter(Boolean).join('\n\n'),
+            auth: sourceCols[0]?.auth ?? { type: 'none' },
+            scripts: {
+                preRequest: {
+                    code: sourceCols.map((c) => c.scripts?.preRequest?.code ?? '').filter(Boolean).join('\n\n'),
+                    approved: sourceCols.every((c) => c.scripts?.preRequest?.approved ?? true),
+                },
+                postResponse: {
+                    code: sourceCols.map((c) => c.scripts?.postResponse?.code ?? '').filter(Boolean).join('\n\n'),
+                    approved: sourceCols.every((c) => c.scripts?.postResponse?.approved ?? true),
+                },
+            },
+            variables: [...mergedVarMap.values()],
+            sortOrder: 0,
+            version: 1,
+        });
+        let requestCount = 0;
+        for (const col of sourceCols) {
+            const folderMap = new Map();
+            const folders = this.store.sqlite.listFolders(col.id);
+            for (const f of folders)
+                folderMap.set(f.id, newId('fld'));
+            for (const f of folders) {
+                this.store.sqlite.saveFolder({
+                    ...f,
+                    id: folderMap.get(f.id),
+                    workspaceId: ws.id,
+                    collectionId: mergedCol.id,
+                    parentFolderId: f.parentFolderId ? (folderMap.get(f.parentFolderId) ?? null) : null,
+                    version: 1,
+                });
+            }
+            const reqs = this.store.sqlite.listRequests(col.id);
+            for (const r of reqs) {
+                requestCount += 1;
+                this.store.sqlite.saveRequest({
+                    ...r,
+                    id: newId('req'),
+                    workspaceId: ws.id,
+                    collectionId: mergedCol.id,
+                    folderId: r.folderId ? (folderMap.get(r.folderId) ?? null) : null,
+                    version: 1,
+                });
+            }
+            // Never delete source collections automatically; users delete collections explicitly.
+        }
+        this.store.recordAudit({
+            organisationId: req.authUser.organisationId,
+            actorId: req.authUser.userId,
+            action: 'collection.merged',
+            resourceType: 'collection',
+            resourceId: mergedCol.id,
+            metadata: { sourceIds: body.collectionIds, requestCount },
+        });
+        return { collection: mergedCol, mergedCount: sourceCols.length, requestCount };
+    }
+    forkCollection(req, id, rawBody) {
+        const body = z.object({ workspaceId: z.string().min(1) }).parse(rawBody);
+        const targetWs = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
+        if (!targetWs) {
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        }
+        const owned = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        const linked = !owned && this.store.sqlite.isUserLinkedToCollection(req.authUser.userId, id);
+        const sourceCol = owned ?? (linked ? this.store.sqlite.getCollection(id) : null);
+        if (!sourceCol) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        }
+        const newColId = newId('col');
+        const forkedCol = this.store.sqlite.saveCollection({
+            ...sourceCol,
+            id: newColId,
+            workspaceId: targetWs.id,
+            name: `${sourceCol.name} (Fork)`,
+            version: 1,
+        });
+        const folderMap = new Map();
+        const sourceFolders = this.store.sqlite.listFolders(sourceCol.id);
+        for (const f of sourceFolders)
+            folderMap.set(f.id, newId('fol'));
+        for (const f of sourceFolders) {
+            this.store.sqlite.saveFolder({
+                ...f,
+                id: folderMap.get(f.id),
+                workspaceId: targetWs.id,
+                collectionId: newColId,
+                parentFolderId: f.parentFolderId ? (folderMap.get(f.parentFolderId) ?? null) : null,
+                version: 1,
+            });
+        }
+        for (const r of this.store.sqlite.listRequests(sourceCol.id)) {
+            this.store.sqlite.saveRequest({
+                ...r,
+                id: newId('req'),
+                workspaceId: targetWs.id,
+                collectionId: newColId,
+                folderId: r.folderId ? (folderMap.get(r.folderId) ?? null) : null,
+                version: 1,
+            });
+        }
+        return forkedCol;
+    }
+    createCollection(req, rawBody) {
+        const parsed = CollectionSchema.partial({ id: true }).parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(parsed.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const saved = this.store.sqlite.saveCollection({ ...parsed, id: parsed.id || newId('col') });
+        this.store.appendSyncEvent({
+            organisationId: req.authUser.organisationId,
+            workspaceId: ws.id,
+            entityType: 'collection',
+            entityId: saved.id,
+            action: 'create',
+            revision: saved.version,
+            payload: saved,
+            idempotencyKey: `col-create-${saved.id}-${saved.version}`,
+            actorId: req.authUser.userId,
+        });
+        return saved;
+    }
+    updateCollection(req, id, rawBody) {
+        const existing = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const bodyObj = (rawBody ?? {});
+        const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
+        const merged = CollectionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
+        return this.store.sqlite.saveCollection(merged, expectedVersion);
+    }
+    deleteCollection(req, id) {
+        const existing = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        this.store.sqlite.deleteCollection(id);
+        const autoEnvName = `${existing.name} Env`;
+        for (const env of this.store.sqlite.listEnvironments(existing.workspaceId)) {
+            if (env.name === autoEnvName) {
+                this.store.sqlite.deleteEnvironment(env.id);
+            }
+        }
+        this.store.appendSyncEvent({
+            organisationId: req.authUser.organisationId,
+            workspaceId: existing.workspaceId,
+            entityType: 'collection',
+            entityId: id,
+            action: 'delete',
+            revision: existing.version + 1,
+            payload: {},
+            idempotencyKey: `col-del-${id}-${Date.now()}`,
+            actorId: req.authUser.userId,
+        });
+        return { deleted: true, id };
+    }
+    createFolder(req, rawBody) {
+        const parsed = FolderSchema.partial({ id: true }).parse(rawBody);
+        const col = this.store.getCollectionForOrg(parsed.collectionId, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        return this.store.sqlite.saveFolder({ ...parsed, id: parsed.id || newId('fol'), workspaceId: col.workspaceId });
+    }
+    updateFolder(req, id, rawBody) {
+        const existing = this.store.getFolderForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
+        const bodyObj = (rawBody ?? {});
+        const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
+        const merged = FolderSchema.parse({ ...existing, ...bodyObj, id: existing.id });
+        return this.store.sqlite.saveFolder(merged, expectedVersion);
+    }
+    deleteFolder(req, id) {
+        const existing = this.store.getFolderForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
+        this.store.sqlite.deleteFolder(id);
+        return { deleted: true, id };
+    }
+    createRequest(req, rawBody) {
+        const parsed = RequestDefinitionSchema.partial({ id: true }).parse(rawBody);
+        const col = this.store.getCollectionForOrg(parsed.collectionId, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const saved = this.store.sqlite.saveRequest({ ...parsed, id: parsed.id || newId('req'), workspaceId: col.workspaceId });
+        this.store.appendSyncEvent({
+            organisationId: req.authUser.organisationId,
+            workspaceId: col.workspaceId,
+            entityType: 'request',
+            entityId: saved.id,
+            action: 'create',
+            revision: saved.version,
+            payload: saved,
+            idempotencyKey: `req-create-${saved.id}-${saved.version}`,
+            actorId: req.authUser.userId,
+        });
+        return saved;
+    }
+    updateRequest(req, id, rawBody) {
+        const existing = this.store.getRequestForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        const bodyObj = (rawBody ?? {});
+        const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
+        const merged = RequestDefinitionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
+        const saved = this.store.sqlite.saveRequest(merged, expectedVersion);
+        this.store.sqlite.recordRevision({
+            id: newId('rev'),
+            workspaceId: existing.workspaceId,
+            entityType: 'request',
+            entityId: saved.id,
+            version: saved.version,
+            snapshotJson: JSON.stringify(saved),
+            authorEmail: req.authUser.email,
+            createdAt: new Date().toISOString(),
+        });
+        this.store.appendSyncEvent({
+            organisationId: req.authUser.organisationId,
+            workspaceId: existing.workspaceId,
+            entityType: 'request',
+            entityId: saved.id,
+            action: 'update',
+            revision: saved.version,
+            payload: saved,
+            idempotencyKey: `req-upd-${saved.id}-${saved.version}`,
+            actorId: req.authUser.userId,
+        });
+        return saved;
+    }
+    deleteRequest(req, id) {
+        const existing = this.store.getRequestForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        this.store.sqlite.deleteRequest(id);
+        this.store.appendSyncEvent({
+            organisationId: req.authUser.organisationId,
+            workspaceId: existing.workspaceId,
+            entityType: 'request',
+            entityId: id,
+            action: 'delete',
+            revision: existing.version + 1,
+            payload: {},
+            idempotencyKey: `req-del-${id}-${Date.now()}`,
+            actorId: req.authUser.userId,
+        });
+        return { deleted: true, id };
+    }
+    listExamples(req, id) {
+        const existing = this.store.getRequestForOrg(id, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        return { items: this.store.sqlite.listExamples(id) };
+    }
+    saveExample(req, rawBody) {
+        const parsed = SavedExampleSchema.partial({ id: true }).parse(rawBody);
+        const existing = this.store.getRequestForOrg(parsed.requestId, req.authUser.organisationId);
+        if (!existing)
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        return this.store.sqlite.saveExample({ ...parsed, id: parsed.id || newId('ex'), workspaceId: existing.workspaceId });
+    }
+    updateExample(req, id, rawBody) {
+        const existing = this.store.sqlite.getExample(id);
+        if (!existing)
+            throw new NotFoundException({ code: 'EXAMPLE_NOT_FOUND', message: 'Example not found' });
+        const reqObj = this.store.getRequestForOrg(existing.requestId, req.authUser.organisationId);
+        if (!reqObj)
+            throw new NotFoundException({ code: 'EXAMPLE_NOT_FOUND', message: 'Example not found' });
+        const patch = z
+            .object({
+            name: z.string().min(1).max(200).optional(),
+            statusCode: z.number().int().min(100).max(599).optional(),
+            statusText: z.string().optional(),
+            body: z.string().optional(),
+        })
+            .parse(rawBody);
+        return this.store.sqlite.saveExample({
+            ...existing,
+            ...patch,
+            version: existing.version + 1,
+        });
+    }
+    deleteExample(req, id) {
+        const existing = this.store.sqlite.getExample(id);
+        if (!existing)
+            throw new NotFoundException({ code: 'EXAMPLE_NOT_FOUND', message: 'Example not found' });
+        const reqObj = this.store.getRequestForOrg(existing.requestId, req.authUser.organisationId);
+        if (!reqObj)
+            throw new NotFoundException({ code: 'EXAMPLE_NOT_FOUND', message: 'Example not found' });
+        this.store.sqlite.deleteExample(id);
+        return { deleted: true, id };
+    }
+    refreshCollection(req, id, rawBody) {
+        const existingCol = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!existingCol)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const body = z
+            .object({
+            content: z.string().min(1).max(5 * 1024 * 1024),
+            apply: z.boolean().default(false),
+            removeMissing: z.boolean().default(false),
+        })
+            .parse(rawBody);
+        const parsed = importOpenApi3(body.content, existingCol.workspaceId);
+        const existingReqs = this.store.sqlite.listRequests(existingCol.id);
+        const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate.replace(/^https?:\/\/[^/]+/, '{{baseUrl}}')}`;
+        const existingByKey = new Map(existingReqs.map((r) => [keyOf(r), r]));
+        const incomingByKey = new Map(parsed.requests.map((r) => [keyOf(r), r]));
+        const added = parsed.requests.filter((r) => !existingByKey.has(keyOf(r)));
+        const updated = parsed.requests.filter((r) => {
+            const prev = existingByKey.get(keyOf(r));
+            if (!prev)
+                return false;
+            return (prev.name !== r.name ||
+                JSON.stringify(prev.body) !== JSON.stringify(r.body) ||
+                JSON.stringify(prev.queryParams) !== JSON.stringify(r.queryParams));
+        });
+        const removed = existingReqs.filter((r) => !incomingByKey.has(keyOf(r)));
+        const unchangedCount = parsed.requests.length - added.length - updated.length;
+        if (body.apply) {
+            for (const r of added) {
+                this.store.sqlite.saveRequest({
+                    ...r,
+                    id: newId('req'),
+                    collectionId: existingCol.id,
+                    folderId: null,
+                    version: 1,
+                });
+            }
+            for (const r of updated) {
+                const prev = existingByKey.get(keyOf(r));
+                this.store.sqlite.saveRequest({
+                    ...prev,
+                    name: r.name,
+                    body: r.body,
+                    queryParams: r.queryParams,
+                    documentation: r.documentation,
+                    version: prev.version + 1,
+                });
+            }
+            if (body.removeMissing) {
+                for (const r of removed) {
+                    this.store.sqlite.deleteRequest(r.id);
+                }
+            }
+        }
+        return {
+            applied: body.apply,
+            added: added.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
+            updated: updated.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
+            removed: removed.map((r) => ({ id: r.id, name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
+            unchangedCount,
+            warnings: parsed.warnings,
+        };
+    }
+    listEnvironments(req, workspaceId) {
+        const workspaces = this.store.listWorkspacesForOrg(req.authUser.organisationId);
+        const targetWs = workspaceId ? workspaces.find((w) => w.id === workspaceId) : workspaces[0];
+        if (!targetWs)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return { items: this.store.sqlite.listEnvironments(targetWs.id) };
+    }
+    saveEnvironment(req, rawBody) {
+        const parsed = EnvironmentSchema.partial({ id: true }).parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(parsed.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return this.store.sqlite.saveEnvironment({ ...parsed, id: parsed.id || newId('env') });
+    }
+    deleteEnvironment(req, id, workspaceId) {
+        let env = workspaceId
+            ? this.store.getEnvironmentForOrg(id, workspaceId, req.authUser.organisationId)
+            : null;
+        if (!env && !workspaceId) {
+            for (const ws of this.store.listWorkspacesForOrg(req.authUser.organisationId)) {
+                const found = this.store.sqlite.listEnvironments(ws.id).find((e) => e.id === id);
+                if (found) {
+                    env = found;
+                    break;
+                }
+            }
+        }
+        if (!env)
+            throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+        this.store.sqlite.deleteEnvironment(id);
+        return { deleted: true, id };
+    }
+    lintCollection(req, id) {
+        const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const requests = this.store.sqlite.listRequests(col.id);
+        return lintCollectionGovernance(col, requests);
+    }
+    listCollectionPrs(req, id) {
+        const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const items = [...this.pullRequests.values()].filter((pr) => pr.organisationId === req.authUser.organisationId &&
+            (pr.targetCollectionId === id || pr.sourceCollectionId === id));
+        return { items };
+    }
+    createCollectionPr(req, sourceId, rawBody) {
+        const body = z
+            .object({
+            targetCollectionId: z.string().min(1),
+            title: z.string().min(1).max(200),
+        })
+            .parse(rawBody);
+        const sourceCol = this.store.getCollectionForOrg(sourceId, req.authUser.organisationId);
+        const targetCol = this.store.getCollectionForOrg(body.targetCollectionId, req.authUser.organisationId);
+        if (!sourceCol || !targetCol) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Source or target collection not found' });
+        }
+        const sourceReqs = this.store.sqlite.listRequests(sourceCol.id);
+        const targetReqs = this.store.sqlite.listRequests(targetCol.id);
+        const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate}`;
+        const targetMap = new Map(targetReqs.map((r) => [keyOf(r), r]));
+        const sourceMap = new Map(sourceReqs.map((r) => [keyOf(r), r]));
+        const added = sourceReqs.filter((r) => !targetMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
+        const modified = sourceReqs
+            .filter((r) => {
+            const t = targetMap.get(keyOf(r));
+            return t && (t.name !== r.name || JSON.stringify(t.body) !== JSON.stringify(r.body));
+        })
+            .map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
+        const removed = targetReqs.filter((r) => !sourceMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
+        const pr = {
+            id: newId('pr'),
+            organisationId: req.authUser.organisationId,
+            sourceCollectionId: sourceCol.id,
+            targetCollectionId: targetCol.id,
+            title: body.title.trim(),
+            status: 'open',
+            createdBy: req.authUser.email,
+            createdAt: new Date().toISOString(),
+            diff: { added, modified, removed },
+        };
+        this.pullRequests.set(pr.id, pr);
+        return pr;
+    }
+    mergeCollectionPr(req, prId) {
+        const pr = this.pullRequests.get(prId);
+        if (!pr || pr.organisationId !== req.authUser.organisationId) {
+            throw new NotFoundException({ code: 'PR_NOT_FOUND', message: 'Pull request not found' });
+        }
+        if (pr.status === 'merged')
+            return pr;
+        const sourceReqs = this.store.sqlite.listRequests(pr.sourceCollectionId);
+        const targetReqs = this.store.sqlite.listRequests(pr.targetCollectionId);
+        const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate}`;
+        const targetMap = new Map(targetReqs.map((r) => [keyOf(r), r]));
+        for (const r of sourceReqs) {
+            const existing = targetMap.get(keyOf(r));
+            if (!existing) {
+                this.store.sqlite.saveRequest({
+                    ...r,
+                    id: newId('req'),
+                    collectionId: pr.targetCollectionId,
+                    folderId: null,
+                    version: 1,
+                });
+            }
+            else if (existing.name !== r.name || JSON.stringify(existing.body) !== JSON.stringify(r.body)) {
+                this.store.sqlite.saveRequest({
+                    ...existing,
+                    name: r.name,
+                    body: r.body,
+                    headers: r.headers,
+                    queryParams: r.queryParams,
+                    version: existing.version + 1,
+                });
+            }
+        }
+        pr.status = 'merged';
+        this.pullRequests.set(pr.id, pr);
+        return pr;
+    }
+    listCatalog(req) {
+        return {
+            items: [...this.catalogEntries.values()].filter((e) => e.organisationId === req.authUser.organisationId),
+        };
+    }
+    publishToCatalog(req, id) {
+        const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const reqs = this.store.sqlite.listRequests(col.id);
+        const entry = {
+            collectionId: col.id,
+            organisationId: req.authUser.organisationId,
+            name: col.name,
+            description: col.description,
+            requestCount: reqs.length,
+            publishedBy: req.authUser.email,
+            publishedAt: new Date().toISOString(),
+        };
+        this.catalogEntries.set(col.id, entry);
+        return entry;
+    }
+    async syncExternalVault(req, workspaceId, rawBody) {
+        const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const body = z
+            .object({
+            provider: z
+                .enum([
+                'hashicorp-kv2',
+                'aws-secrets-manager',
+                'azure-key-vault',
+                'gcp-secret-manager',
+                'custom-json',
+            ])
+                .default('hashicorp-kv2'),
+            url: z.string().optional(),
+            token: z.string().optional(),
+            region: z.string().optional(),
+            secretName: z.string().optional(),
+            accessKeyId: z.string().optional(),
+            secretAccessKey: z.string().optional(),
+            sessionToken: z.string().optional(),
+            vaultName: z.string().optional(),
+            projectId: z.string().optional(),
+            targetEnvironmentId: z.string().optional(),
+        })
+            .parse(rawBody);
+        let rawKv = {};
+        if (body.provider === 'aws-secrets-manager') {
+            const region = body.region?.trim() || 'us-east-1';
+            const secretId = body.secretName?.trim();
+            if (!secretId || !body.accessKeyId || !body.secretAccessKey) {
+                throw new BadRequestException({
+                    code: 'INVALID_AWS_VAULT_CONFIG',
+                    message: 'AWS Secrets Manager requires secretName, accessKeyId, and secretAccessKey',
+                });
+            }
+            const host = body.url ? new URL(body.url).host : `secretsmanager.${region}.amazonaws.com`;
+            const endpoint = body.url || `https://${host}/`;
+            const payload = JSON.stringify({ SecretId: secretId });
+            const headers = buildAwsSigV4Headers({
+                method: 'POST',
+                host,
+                path: '/',
+                service: 'secretsmanager',
+                region,
+                accessKeyId: body.accessKeyId,
+                secretAccessKey: body.secretAccessKey,
+                sessionToken: body.sessionToken,
+                target: 'secretsmanager.GetSecretValue',
+                body: payload,
+            });
+            const res = await fetch(endpoint, { method: 'POST', headers, body: payload });
+            if (!res.ok) {
+                throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `AWS Secrets Manager returned HTTP ${res.status}` });
+            }
+            const json = (await res.json());
+            if (json.SecretString) {
+                try {
+                    rawKv = JSON.parse(json.SecretString);
+                }
+                catch {
+                    rawKv = { [secretId]: json.SecretString };
+                }
+            }
+        }
+        else if (body.provider === 'azure-key-vault') {
+            const vaultName = body.vaultName?.trim();
+            const secretName = body.secretName?.trim();
+            if ((!body.url && (!vaultName || !secretName)) || !body.token) {
+                throw new BadRequestException({
+                    code: 'INVALID_AZURE_VAULT_CONFIG',
+                    message: 'Azure Key Vault requires vaultName, secretName (or URL), and bearer token',
+                });
+            }
+            const endpoint = body.url ||
+                `https://${encodeURIComponent(vaultName)}.vault.azure.net/secrets/${encodeURIComponent(secretName)}?api-version=7.4`;
+            const res = await fetch(endpoint, {
+                headers: { Authorization: `Bearer ${body.token}`, Accept: 'application/json' },
+            });
+            if (!res.ok) {
+                throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `Azure Key Vault returned HTTP ${res.status}` });
+            }
+            const json = (await res.json());
+            if (json.value !== undefined) {
+                try {
+                    const parsed = JSON.parse(json.value);
+                    rawKv = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                        ? parsed
+                        : { [secretName || 'AZURE_SECRET']: json.value };
+                }
+                catch {
+                    rawKv = { [secretName || 'AZURE_SECRET']: json.value };
+                }
+            }
+        }
+        else if (body.provider === 'gcp-secret-manager') {
+            const projectId = body.projectId?.trim();
+            const secretName = body.secretName?.trim();
+            if ((!body.url && (!projectId || !secretName)) || !body.token) {
+                throw new BadRequestException({
+                    code: 'INVALID_GCP_VAULT_CONFIG',
+                    message: 'GCP Secret Manager requires projectId, secretName (or URL), and bearer token',
+                });
+            }
+            const endpoint = body.url ||
+                `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretName)}/versions/latest:access`;
+            const res = await fetch(endpoint, {
+                headers: { Authorization: `Bearer ${body.token}`, Accept: 'application/json' },
+            });
+            if (!res.ok) {
+                throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `GCP Secret Manager returned HTTP ${res.status}` });
+            }
+            const json = (await res.json());
+            const decoded = json.payload?.data
+                ? Buffer.from(json.payload.data, 'base64').toString('utf8')
+                : '';
+            if (decoded) {
+                try {
+                    const parsed = JSON.parse(decoded);
+                    rawKv = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                        ? parsed
+                        : { [secretName || 'GCP_SECRET']: decoded };
+                }
+                catch {
+                    rawKv = { [secretName || 'GCP_SECRET']: decoded };
+                }
+            }
+        }
+        else {
+            if (!body.url) {
+                throw new BadRequestException({ code: 'INVALID_VAULT_URL', message: 'Vault URL is required' });
+            }
+            const parsedUrl = new URL(body.url);
+            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+                throw new NotFoundException({ code: 'INVALID_VAULT_URL', message: 'Vault URL must be HTTP(S)' });
+            }
+            const headers = { Accept: 'application/json' };
+            if (body.token)
+                headers['X-Vault-Token'] = body.token;
+            const res = await fetch(parsedUrl.toString(), { headers });
+            if (!res.ok) {
+                throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `Vault returned HTTP ${res.status}` });
+            }
+            const json = (await res.json());
+            rawKv =
+                body.provider === 'hashicorp-kv2' && json.data && typeof json.data === 'object'
+                    ? json.data.data ?? json.data
+                    : json;
+        }
+        const existingEnvs = this.store.sqlite.listEnvironments(ws.id);
+        const targetEnv = (body.targetEnvironmentId ? existingEnvs.find((e) => e.id === body.targetEnvironmentId) : null) ??
+            existingEnvs.find((e) => e.name === 'Vault Secrets');
+        const vars = targetEnv ? [...targetEnv.variables] : [];
+        const syncedKeys = [];
+        for (const [k, v] of Object.entries(rawKv ?? {})) {
+            if (v === null || v === undefined || typeof v === 'object')
+                continue;
+            syncedKeys.push(k);
+            const idx = vars.findIndex((item) => item.key === k);
+            const nextEntry = { id: idx >= 0 ? vars[idx].id : newId('evar'), key: k, value: String(v), enabled: true, isSecret: true };
+            if (idx >= 0)
+                vars[idx] = nextEntry;
+            else
+                vars.push(nextEntry);
+        }
+        const saved = this.store.sqlite.saveEnvironment({
+            id: targetEnv?.id ?? newId('env'),
+            workspaceId: ws.id,
+            name: targetEnv?.name ?? 'Vault Secrets',
+            isActive: targetEnv?.isActive ?? false,
+            variables: vars,
+            version: (targetEnv?.version ?? 0) + 1,
+        });
+        return { provider: body.provider, environmentId: saved.id, syncedKeys };
+    }
+    // --- P8-01: OpenAPI Spec Designer ---
+    listSpecs(req, workspaceId) {
+        const wsId = workspaceId ?? 'ws-default';
+        const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return { items: this.store.sqlite.listApiSpecs(ws.id) };
+    }
+    createSpec(req, rawBody) {
+        const body = z
+            .object({
+            workspaceId: z.string().default('ws-default'),
+            name: z.string().min(1).max(200),
+            format: z.enum(['yaml', 'json']).default('yaml'),
+            content: z.string().min(1),
+        })
+            .parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return this.store.sqlite.upsertApiSpec({
+            id: newId('spec'),
+            workspaceId: ws.id,
+            name: body.name,
+            format: body.format,
+            content: body.content,
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            updatedBy: req.authUser.email,
+        });
+    }
+    updateSpec(req, id, rawBody) {
+        const existing = this.store.sqlite.getApiSpec(id);
+        if (!existing)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const ws = this.store.getWorkspaceForOrg(existing.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const body = z
+            .object({
+            name: z.string().min(1).max(200).optional(),
+            format: z.enum(['yaml', 'json']).optional(),
+            content: z.string().min(1).optional(),
+        })
+            .parse(rawBody);
+        return this.store.sqlite.upsertApiSpec({
+            ...existing,
+            name: body.name ?? existing.name,
+            format: body.format ?? existing.format,
+            content: body.content ?? existing.content,
+            version: existing.version + 1,
+            updatedAt: new Date().toISOString(),
+            updatedBy: req.authUser.email,
+        });
+    }
+    deleteSpec(req, id) {
+        const existing = this.store.sqlite.getApiSpec(id);
+        if (!existing)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const ws = this.store.getWorkspaceForOrg(existing.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        return { deleted: this.store.sqlite.deleteApiSpec(id) };
+    }
+    validateSpec(rawBody) {
+        const body = z.object({ content: z.string() }).parse(rawBody);
+        return validateAndOutlineOpenApi(body.content);
+    }
+    syncSpecToCollection(req, id) {
+        const spec = this.store.sqlite.getApiSpec(id);
+        if (!spec)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const ws = this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const imported = importOpenApi3(spec.content, ws.id);
+        const col = imported.collection;
+        if (!col)
+            throw new BadRequestException({ code: 'EMPTY_SPEC', message: 'Spec produced no collection' });
+        const savedCol = this.store.sqlite.saveCollection({ ...col, name: spec.name });
+        for (const f of imported.folders)
+            this.store.sqlite.saveFolder(f);
+        for (const r of imported.requests)
+            this.store.sqlite.saveRequest(r);
+        return {
+            collection: savedCol,
+            folderCount: imported.folders.length,
+            requestCount: imported.requests.length,
+        };
+    }
+    generateSpecFromCollection(req, id, rawBody) {
+        const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const body = z.object({ format: z.enum(['yaml', 'json']).default('yaml') }).parse(rawBody ?? {});
+        const folders = this.store.sqlite.listFolders(col.id);
+        const requests = this.store.sqlite.listRequests(col.id);
+        const openApiObj = exportOpenApi3Collection({ collection: col, folders, requests, examples: [] });
+        const content = body.format === 'yaml'
+            ? YAML.stringify(openApiObj)
+            : JSON.stringify(openApiObj, null, 2);
+        return this.store.sqlite.upsertApiSpec({
+            id: newId('spec'),
+            workspaceId: col.workspaceId,
+            name: `${col.name} OpenAPI`,
+            format: body.format,
+            content,
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            updatedBy: req.authUser.email,
+        });
+    }
+    // --- P8-03: Full Client SDK Generation ---
+    generateSdkForCollection(req, id, rawBody) {
+        const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const body = z
+            .object({
+            language: z.enum(['typescript', 'python', 'go']).default('typescript'),
+            packageName: z.string().optional(),
+        })
+            .parse(rawBody ?? {});
+        const requests = this.store.sqlite.listRequests(col.id);
+        return generateCollectionSdk(col, requests, body.language, body.packageName);
+    }
+    // --- P8-05: Two-Way Git Sync ---
+    listGitSyncConnections(req, workspaceId) {
+        const wsId = workspaceId ?? 'ws-default';
+        const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const items = this.store.sqlite.listGitConnections(ws.id).map((c) => ({
+            ...c,
+            token: undefined,
+        }));
+        return { items };
+    }
+    connectGitSync(req, rawBody) {
+        const body = z
+            .object({
+            workspaceId: z.string().default('ws-default'),
+            collectionId: z.string().min(1),
+            provider: z.enum(['github', 'gitlab', 'bitbucket']),
+            repoUrl: z.string().url(),
+            branch: z.string().min(1).default('main'),
+            filePath: z.string().min(1).default('postpecker-collection.json'),
+            token: z.string().default(''),
+        })
+            .parse(rawBody);
+        const col = this.store.getCollectionForOrg(body.collectionId, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        parseGitRepoCoordinates(body.provider, body.repoUrl);
+        const saved = this.store.sqlite.upsertGitConnection({
+            id: newId('git'),
+            workspaceId: col.workspaceId,
+            collectionId: col.id,
+            provider: body.provider,
+            repoUrl: body.repoUrl,
+            branch: body.branch,
+            filePath: body.filePath,
+            token: body.token,
+            createdAt: new Date().toISOString(),
+        });
+        return { ...saved, token: undefined, hasToken: Boolean(saved.token) };
+    }
+    deleteGitSync(req, id) {
+        const conn = this.store.sqlite.getGitConnection(id);
+        if (!conn)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const ws = this.store.getWorkspaceForOrg(conn.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        return { deleted: this.store.sqlite.deleteGitConnection(id) };
+    }
+    serializeCollectionForGit(collectionId, filePath) {
+        const col = this.store.sqlite.getCollection(collectionId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const folders = this.store.sqlite.listFolders(col.id);
+        const requests = this.store.sqlite.listRequests(col.id);
+        if (filePath.endsWith('.yaml') || filePath.endsWith('.yml')) {
+            return YAML.stringify(exportOpenApi3Collection({ collection: col, folders, requests, examples: [] }));
+        }
+        return JSON.stringify(exportPostmanV21Collection({ collection: col, folders, requests, examples: [] }), null, 2);
+    }
+    diffGitSync(req, id) {
+        const conn = this.store.sqlite.getGitConnection(id);
+        if (!conn)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const ws = this.store.getWorkspaceForOrg(conn.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const localContent = this.serializeCollectionForGit(conn.collectionId, conn.filePath);
+        const baseContent = conn.lastSyncedContent ?? '';
+        return {
+            connectionId: conn.id,
+            filePath: conn.filePath,
+            branch: conn.branch,
+            diff: computeSimpleLineDiff(baseContent, localContent),
+        };
+    }
+    async pushGitSync(req, id, rawBody) {
+        const conn = this.store.sqlite.getGitConnection(id);
+        if (!conn)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const ws = this.store.getWorkspaceForOrg(conn.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const body = z.object({ commitMessage: z.string().default('Sync collection from SilkKite') }).parse(rawBody ?? {});
+        const content = this.serializeCollectionForGit(conn.collectionId, conn.filePath);
+        const coords = parseGitRepoCoordinates(conn.provider, conn.repoUrl);
+        let commitSha = `local-${Date.now().toString(16)}`;
+        let remoteStatus = 'snapshot-saved';
+        if (conn.token && conn.provider === 'github') {
+            const apiUrl = `${coords.apiBase}/repos/${coords.owner}/${coords.repo}/contents/${encodeURIComponent(conn.filePath).replace(/%2F/g, '/')}`;
+            const headers = {
+                Authorization: `Bearer ${conn.token}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'User-Agent': 'SilkKite-GitSync',
+            };
+            let existingSha;
+            const getRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
+            if (getRes.ok) {
+                const existingJson = (await getRes.json());
+                existingSha = existingJson.sha;
+            }
+            const putRes = await fetch(apiUrl, {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({
+                    message: body.commitMessage,
+                    branch: conn.branch,
+                    content: Buffer.from(content, 'utf8').toString('base64'),
+                    ...(existingSha ? { sha: existingSha } : {}),
+                }),
+            });
+            if (!putRes.ok) {
+                throw new BadRequestException({
+                    code: 'GIT_PUSH_FAILED',
+                    message: `GitHub push failed: HTTP ${putRes.status}`,
+                });
+            }
+            const putJson = (await putRes.json());
+            commitSha = putJson.commit?.sha ?? commitSha;
+            remoteStatus = 'pushed-to-github';
+        }
+        else if (conn.token && conn.provider === 'gitlab') {
+            const projectId = encodeURIComponent(`${coords.owner}/${coords.repo}`);
+            const filePathEnc = encodeURIComponent(conn.filePath);
+            const apiUrl = `${coords.apiBase}/projects/${projectId}/repository/files/${filePathEnc}`;
+            const headers = {
+                'PRIVATE-TOKEN': conn.token,
+                'Content-Type': 'application/json',
+            };
+            const checkRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
+            const method = checkRes.ok ? 'PUT' : 'POST';
+            const pushRes = await fetch(apiUrl, {
+                method,
+                headers,
+                body: JSON.stringify({
+                    branch: conn.branch,
+                    content,
+                    commit_message: body.commitMessage,
+                }),
+            });
+            if (!pushRes.ok) {
+                throw new BadRequestException({ code: 'GIT_PUSH_FAILED', message: `GitLab push failed: HTTP ${pushRes.status}` });
+            }
+            remoteStatus = 'pushed-to-gitlab';
+        }
+        const syncedAt = new Date().toISOString();
+        this.store.sqlite.upsertGitConnection({
+            ...conn,
+            lastSyncedAt: syncedAt,
+            lastCommitSha: commitSha,
+            lastSyncedContent: content,
+        });
+        return { syncedAt, commitSha, remoteStatus };
+    }
+    async pullGitSync(req, id) {
+        const conn = this.store.sqlite.getGitConnection(id);
+        if (!conn)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const ws = this.store.getWorkspaceForOrg(conn.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const coords = parseGitRepoCoordinates(conn.provider, conn.repoUrl);
+        let remoteText = conn.lastSyncedContent ?? '';
+        if (conn.provider === 'github' && conn.token) {
+            const apiUrl = `${coords.apiBase}/repos/${coords.owner}/${coords.repo}/contents/${encodeURIComponent(conn.filePath).replace(/%2F/g, '/')}?ref=${encodeURIComponent(conn.branch)}`;
+            const res = await fetch(apiUrl, {
+                headers: {
+                    Authorization: `Bearer ${conn.token}`,
+                    Accept: 'application/vnd.github+json',
+                    'User-Agent': 'SilkKite-GitSync',
+                },
+            });
+            if (!res.ok) {
+                throw new BadRequestException({ code: 'GIT_PULL_FAILED', message: `GitHub pull failed: HTTP ${res.status}` });
+            }
+            const json = (await res.json());
+            if (json.content) {
+                remoteText = Buffer.from(json.content, 'base64').toString('utf8');
+            }
+        }
+        else if (conn.provider === 'gitlab' && conn.token) {
+            const projectId = encodeURIComponent(`${coords.owner}/${coords.repo}`);
+            const filePathEnc = encodeURIComponent(conn.filePath);
+            const apiUrl = `${coords.apiBase}/projects/${projectId}/repository/files/${filePathEnc}/raw?ref=${encodeURIComponent(conn.branch)}`;
+            const res = await fetch(apiUrl, { headers: { 'PRIVATE-TOKEN': conn.token } });
+            if (!res.ok) {
+                throw new BadRequestException({ code: 'GIT_PULL_FAILED', message: `GitLab pull failed: HTTP ${res.status}` });
+            }
+            remoteText = await res.text();
+        }
+        if (!remoteText.trim()) {
+            throw new BadRequestException({ code: 'NO_REMOTE_CONTENT', message: 'No remote content available to pull' });
+        }
+        const imported = conn.filePath.endsWith('.yaml') || conn.filePath.endsWith('.yml')
+            ? importOpenApi3(remoteText, ws.id)
+            : importPostmanCollection(remoteText, ws.id);
+        const existingCol = this.store.sqlite.getCollection(conn.collectionId);
+        let updatedRequests = 0;
+        for (const r of imported.requests) {
+            this.store.sqlite.saveRequest({
+                ...r,
+                collectionId: existingCol?.id ?? r.collectionId,
+                workspaceId: ws.id,
+            });
+            updatedRequests += 1;
+        }
+        const syncedAt = new Date().toISOString();
+        this.store.sqlite.upsertGitConnection({
+            ...conn,
+            lastSyncedAt: syncedAt,
+            lastSyncedContent: remoteText,
+        });
+        return { syncedAt, updatedRequests };
+    }
+    async createGitPullRequest(req, id, rawBody) {
+        const conn = this.store.sqlite.getGitConnection(id);
+        if (!conn)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const ws = this.store.getWorkspaceForOrg(conn.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
+        const body = z
+            .object({
+            title: z.string().min(1),
+            baseBranch: z.string().default('main'),
+            description: z.string().default('Automated API sync from SilkKite'),
+        })
+            .parse(rawBody);
+        const coords = parseGitRepoCoordinates(conn.provider, conn.repoUrl);
+        if (conn.provider === 'github' && conn.token) {
+            const res = await fetch(`${coords.apiBase}/repos/${coords.owner}/${coords.repo}/pulls`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${conn.token}`,
+                    Accept: 'application/vnd.github+json',
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'SilkKite-GitSync',
+                },
+                body: JSON.stringify({
+                    title: body.title,
+                    head: conn.branch,
+                    base: body.baseBranch,
+                    body: body.description,
+                }),
+            });
+            if (!res.ok) {
+                throw new BadRequestException({ code: 'GIT_PR_FAILED', message: `GitHub PR failed: HTTP ${res.status}` });
+            }
+            const pr = (await res.json());
+            return { url: pr.html_url, number: pr.number, provider: 'github' };
+        }
+        throw new BadRequestException({
+            code: 'GIT_TOKEN_REQUIRED',
+            message: 'A valid GitHub token on a feature branch is required to open a remote PR',
+        });
+    }
+    // --- P8-08: Per-Domain mTLS Client Certificates ---
+    listCertificates(req, workspaceId) {
+        const wsId = workspaceId ?? 'ws-default';
+        const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const items = this.store.sqlite.listClientCertificates(ws.id).map((c) => ({
+            ...c,
+            keyPem: c.keyPem ? '***REDACTED***' : undefined,
+            pfxBase64: c.pfxBase64 ? '***REDACTED***' : undefined,
+            passphrase: c.passphrase ? '***' : undefined,
+        }));
+        return { items };
+    }
+    createCertificate(req, rawBody) {
+        const body = z
+            .object({
+            workspaceId: z.string().default('ws-default'),
+            hostPattern: z.string().min(1).max(200),
+            certPem: z.string().optional(),
+            keyPem: z.string().optional(),
+            caPem: z.string().optional(),
+            pfxBase64: z.string().optional(),
+            passphrase: z.string().optional(),
+            enabled: z.boolean().default(true),
+        })
+            .parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const saved = this.store.sqlite.upsertClientCertificate({
+            id: newId('cert'),
+            workspaceId: ws.id,
+            hostPattern: body.hostPattern.trim(),
+            certPem: body.certPem,
+            keyPem: body.keyPem,
+            caPem: body.caPem,
+            pfxBase64: body.pfxBase64,
+            passphrase: body.passphrase,
+            enabled: body.enabled,
+            createdAt: new Date().toISOString(),
+        });
+        return {
+            ...saved,
+            keyPem: saved.keyPem ? '***REDACTED***' : undefined,
+            pfxBase64: saved.pfxBase64 ? '***REDACTED***' : undefined,
+            passphrase: saved.passphrase ? '***' : undefined,
+        };
+    }
+    deleteCertificate(req, id, workspaceId) {
+        const wsId = workspaceId ?? 'ws-default';
+        const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return { deleted: this.store.sqlite.deleteClientCertificate(id) };
+    }
+    // --- P8-09: Org-Wide Governance Policy & Analytics Dashboard ---
+    getOrgGovernancePolicy(req, orgId) {
+        if (req.authUser.organisationId !== orgId) {
+            throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Organisation not found' });
+        }
+        return this.store.sqlite.getOrgGovernancePolicy(orgId);
+    }
+    updateOrgGovernancePolicy(req, orgId, rawBody) {
+        if (req.authUser.organisationId !== orgId) {
+            throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Organisation not found' });
+        }
+        const body = z
+            .object({
+            requireAuth: z.boolean().default(true),
+            requireDescriptions: z.boolean().default(true),
+            requireHttps: z.boolean().default(true),
+            namingConvention: z.enum(['any', 'kebab-case', 'Title Case']).default('any'),
+            minScore: z.number().int().min(0).max(100).default(75),
+        })
+            .parse(rawBody);
+        return this.store.sqlite.upsertOrgGovernancePolicy(orgId, body);
+    }
+    getOrgAnalytics(req, orgId) {
+        if (req.authUser.organisationId !== orgId) {
+            throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Organisation not found' });
+        }
+        const policy = this.store.sqlite.getOrgGovernancePolicy(orgId);
+        const workspaces = this.store.listWorkspacesForOrg(orgId);
+        const members = this.store.members.get(orgId) ?? [];
+        let totalCollections = 0;
+        let totalRequests = 0;
+        let totalEnvironments = 0;
+        let totalMonitors = 0;
+        let totalSpecs = 0;
+        let totalRuns = 0;
+        let passedRuns = 0;
+        let failedRuns = 0;
+        let totalDurationMs = 0;
+        const collectionScores = [];
+        for (const ws of workspaces) {
+            const cols = this.store.sqlite.listCollections(ws.id);
+            const envs = this.store.sqlite.listEnvironments(ws.id);
+            const monitors = this.store.sqlite.listMonitors(ws.id);
+            const specs = this.store.sqlite.listApiSpecs(ws.id);
+            const runs = this.store.sqlite.listRunHistory(ws.id, 200);
+            totalCollections += cols.length;
+            totalEnvironments += envs.length;
+            totalMonitors += monitors.length;
+            totalSpecs += specs.length;
+            for (const run of runs) {
+                totalRuns += 1;
+                totalDurationMs += run.timings?.totalMs ?? 0;
+                if (run.error || (run.statusCode !== null && run.statusCode !== undefined && run.statusCode >= 400)) {
+                    failedRuns += 1;
+                }
+                else {
+                    passedRuns += 1;
+                }
+            }
+            for (const col of cols) {
+                const reqs = this.store.sqlite.listRequests(col.id);
+                totalRequests += reqs.length;
+                const lint = lintCollectionGovernance(col, reqs);
+                collectionScores.push({
+                    collectionId: col.id,
+                    collectionName: col.name,
+                    workspaceName: ws.name,
+                    requestCount: reqs.length,
+                    score: lint.score,
+                    compliant: lint.score >= policy.minScore,
+                    issueCount: lint.findings.length,
+                });
+            }
+        }
+        const avgGovernanceScore = collectionScores.length > 0
+            ? Math.round(collectionScores.reduce((acc, c) => acc + c.score, 0) / collectionScores.length)
+            : 100;
+        return {
+            organisationId: orgId,
+            policy,
+            totals: {
+                workspaces: workspaces.length,
+                members: members.length,
+                collections: totalCollections,
+                requests: totalRequests,
+                environments: totalEnvironments,
+                monitors: totalMonitors,
+                specs: totalSpecs,
+                runs: totalRuns,
+                passedRuns,
+                failedRuns,
+                avgLatencyMs: totalRuns > 0 ? Math.round(totalDurationMs / totalRuns) : 0,
+                avgGovernanceScore,
+            },
+            collectionScores,
+        };
+    }
+};
+__decorate([
+    Get('workspaces'),
+    __param(0, Req()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listWorkspaces", null);
+__decorate([
+    Post('workspaces'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createWorkspace", null);
+__decorate([
+    Patch('workspaces/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateWorkspace", null);
+__decorate([
+    Get('collections'),
+    __param(0, Req()),
+    __param(1, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listCollections", null);
+__decorate([
+    Get('collections/:id/code'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "getCollectionCode", null);
+__decorate([
+    Get('collections/:id/joined-members'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listJoinedMembers", null);
+__decorate([
+    Delete('collections/:id/joined-members/:userId'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Param('userId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "removeJoinedMember", null);
+__decorate([
+    Post('collections/join'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "joinCollectionByCode", null);
+__decorate([
+    Delete('collections/:id/leave'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "leaveJoinedCollection", null);
+__decorate([
+    Post('collections/merge'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "mergeCollections", null);
+__decorate([
+    Post('collections/:id/fork'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "forkCollection", null);
+__decorate([
+    Post('collections'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createCollection", null);
+__decorate([
+    Patch('collections/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateCollection", null);
+__decorate([
+    Delete('collections/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteCollection", null);
+__decorate([
+    Post('folders'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createFolder", null);
+__decorate([
+    Patch('folders/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateFolder", null);
+__decorate([
+    Delete('folders/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteFolder", null);
+__decorate([
+    Post('requests'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createRequest", null);
+__decorate([
+    Patch('requests/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateRequest", null);
+__decorate([
+    Delete('requests/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteRequest", null);
+__decorate([
+    Get('requests/:id/examples'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listExamples", null);
+__decorate([
+    Post('examples'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "saveExample", null);
+__decorate([
+    Patch('examples/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateExample", null);
+__decorate([
+    Delete('examples/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteExample", null);
+__decorate([
+    Post('collections/:id/refresh'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "refreshCollection", null);
+__decorate([
+    Get('environments'),
+    __param(0, Req()),
+    __param(1, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listEnvironments", null);
+__decorate([
+    Post('environments'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "saveEnvironment", null);
+__decorate([
+    Delete('environments/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteEnvironment", null);
+__decorate([
+    Post('collections/:id/governance-lint'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "lintCollection", null);
+__decorate([
+    Get('collections/:id/pull-requests'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listCollectionPrs", null);
+__decorate([
+    Post('collections/:id/pull-requests'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createCollectionPr", null);
+__decorate([
+    Post('pull-requests/:prId/merge'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('prId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "mergeCollectionPr", null);
+__decorate([
+    Get('catalog'),
+    __param(0, Req()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listCatalog", null);
+__decorate([
+    Post('collections/:id/publish-catalog'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "publishToCatalog", null);
+__decorate([
+    Post('workspaces/:id/vault/sync'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], WorkspaceController.prototype, "syncExternalVault", null);
+__decorate([
+    Get('specs'),
+    __param(0, Req()),
+    __param(1, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listSpecs", null);
+__decorate([
+    Post('specs'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createSpec", null);
+__decorate([
+    Patch('specs/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateSpec", null);
+__decorate([
+    Delete('specs/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteSpec", null);
+__decorate([
+    Post('specs/validate'),
+    __param(0, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "validateSpec", null);
+__decorate([
+    Post('specs/:id/sync-collection'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "syncSpecToCollection", null);
+__decorate([
+    Post('collections/:id/generate-spec'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "generateSpecFromCollection", null);
+__decorate([
+    Post('collections/:id/generate-sdk'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "generateSdkForCollection", null);
+__decorate([
+    Get('git-sync'),
+    __param(0, Req()),
+    __param(1, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listGitSyncConnections", null);
+__decorate([
+    Post('git-sync/connect'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "connectGitSync", null);
+__decorate([
+    Delete('git-sync/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteGitSync", null);
+__decorate([
+    Post('git-sync/:id/diff'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "diffGitSync", null);
+__decorate([
+    Post('git-sync/:id/push'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], WorkspaceController.prototype, "pushGitSync", null);
+__decorate([
+    Post('git-sync/:id/pull'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", Promise)
+], WorkspaceController.prototype, "pullGitSync", null);
+__decorate([
+    Post('git-sync/:id/pull-request'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], WorkspaceController.prototype, "createGitPullRequest", null);
+__decorate([
+    Get('certificates'),
+    __param(0, Req()),
+    __param(1, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listCertificates", null);
+__decorate([
+    Post('certificates'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "createCertificate", null);
+__decorate([
+    Delete('certificates/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteCertificate", null);
+__decorate([
+    Get('organisations/:id/governance-policy'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "getOrgGovernancePolicy", null);
+__decorate([
+    Put('organisations/:id/governance-policy'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateOrgGovernancePolicy", null);
+__decorate([
+    Get('organisations/:id/analytics'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "getOrgAnalytics", null);
+WorkspaceController = __decorate([
+    Controller(),
+    __param(0, Inject(ControlPlaneStore)),
+    __metadata("design:paramtypes", [ControlPlaneStore])
+], WorkspaceController);
+export { WorkspaceController };
+//# sourceMappingURL=workspace.controller.js.map

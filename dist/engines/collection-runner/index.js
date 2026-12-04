@@ -1,0 +1,287 @@
+import { CookieJar, prepareAndExecuteHttpRequest } from '../request-engine/index.js';
+export const MAX_RUNNER_ITERATIONS = 100;
+export function parseIterationData(format, content) {
+    const trimmed = content.trim();
+    if (!trimmed)
+        return [{}];
+    if (format === 'json') {
+        const parsed = JSON.parse(trimmed);
+        if (!Array.isArray(parsed)) {
+            throw new Error('JSON iteration data must be an array of objects');
+        }
+        if (parsed.length > MAX_RUNNER_ITERATIONS) {
+            throw new Error(`Iteration data exceeds maximum of ${MAX_RUNNER_ITERATIONS} rows`);
+        }
+        if (parsed.length === 0)
+            return [{}];
+        return parsed.map((row, idx) => {
+            if (!row || typeof row !== 'object' || Array.isArray(row)) {
+                throw new Error(`Iteration row ${idx + 1} must be an object`);
+            }
+            const out = {};
+            for (const [k, v] of Object.entries(row)) {
+                out[k] = v === null || v === undefined ? '' : String(v);
+            }
+            return out;
+        });
+    }
+    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length < 2) {
+        throw new Error('CSV iteration data must include a header row and at least one data row');
+    }
+    const headers = splitCsvLine(lines[0]);
+    if (headers.length === 0 || headers.some((h) => !h)) {
+        throw new Error('CSV header row contains empty column names');
+    }
+    const dataLines = lines.slice(1);
+    if (dataLines.length > MAX_RUNNER_ITERATIONS) {
+        throw new Error(`CSV iteration data exceeds maximum of ${MAX_RUNNER_ITERATIONS} rows`);
+    }
+    return dataLines.map((line) => {
+        const cells = splitCsvLine(line);
+        const record = {};
+        headers.forEach((h, i) => {
+            record[h] = cells[i] ?? '';
+        });
+        return record;
+    });
+}
+function splitCsvLine(line) {
+    const out = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+                current += '"';
+                i += 1;
+            }
+            else {
+                inQuotes = !inQuotes;
+            }
+        }
+        else if (ch === ',' && !inQuotes) {
+            out.push(current.trim());
+            current = '';
+        }
+        else {
+            current += ch;
+        }
+    }
+    out.push(current.trim());
+    return out;
+}
+export async function runCollection(params) {
+    const startedAt = new Date().toISOString();
+    const iterations = params.iterations && params.iterations.length > 0 ? params.iterations : [{}];
+    if (iterations.length > MAX_RUNNER_ITERATIONS) {
+        throw new Error(`Iteration count exceeds maximum of ${MAX_RUNNER_ITERATIONS}`);
+    }
+    const items = [];
+    let status = 'completed';
+    outer: for (let iterIdx = 0; iterIdx < iterations.length; iterIdx += 1) {
+        const iterationData = iterations[iterIdx];
+        // Fresh cookie jar per iteration for run isolation
+        const cookieJar = new CookieJar();
+        let reqIdx = 0;
+        let steps = 0;
+        const maxSteps = Math.max(params.requests.length * 3, 1);
+        while (reqIdx < params.requests.length && steps < maxSteps) {
+            steps += 1;
+            if (params.signal?.aborted) {
+                status = 'cancelled';
+                break outer;
+            }
+            const req = params.requests[reqIdx];
+            let nextOverride;
+            const result = await prepareAndExecuteHttpRequest({
+                runId: `${params.runId}-i${iterIdx + 1}-r${steps}`,
+                request: req,
+                scopes: {
+                    ...params.scopes,
+                    iterationData,
+                },
+                workspaceAuth: params.workspaceAuth,
+                collectionAuth: params.collectionAuth,
+                executionMode: 'backend-runner',
+                cookieJar,
+                signal: params.signal,
+                allowUrlHost: params.allowUrlHost,
+                onNextRequest: (target) => {
+                    nextOverride = target;
+                },
+            });
+            items.push({
+                iteration: iterIdx + 1,
+                requestId: req.id,
+                requestName: req.name,
+                method: req.method,
+                result,
+            });
+            if (result.status === 'cancelled') {
+                status = 'cancelled';
+                break outer;
+            }
+            const hasFailedAssertion = result.assertions.some((a) => !a.passed);
+            if (result.status === 'failed' || hasFailedAssertion) {
+                status = 'failed';
+                if (params.stopOnError) {
+                    break outer;
+                }
+            }
+            if (nextOverride === null) {
+                break;
+            }
+            if (typeof nextOverride === 'string') {
+                const targetIdx = params.requests.findIndex((r) => r.name === nextOverride || r.id === nextOverride);
+                if (targetIdx >= 0) {
+                    reqIdx = targetIdx;
+                    continue;
+                }
+            }
+            reqIdx += 1;
+        }
+    }
+    const totalAssertions = items.reduce((acc, it) => acc + it.result.assertions.length, 0);
+    const passedAssertions = items.reduce((acc, it) => acc + it.result.assertions.filter((a) => a.passed).length, 0);
+    const failedAssertions = totalAssertions - passedAssertions;
+    const passedRequests = items.filter((it) => it.result.status === 'completed' && it.result.assertions.every((a) => a.passed)).length;
+    return {
+        runId: params.runId,
+        status,
+        totalIterations: iterations.length,
+        totalRequests: items.length,
+        passedRequests,
+        failedRequests: items.length - passedRequests,
+        totalAssertions,
+        passedAssertions,
+        failedAssertions,
+        items,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+    };
+}
+function percentile(sorted, p) {
+    if (sorted.length === 0)
+        return 0;
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+    return Math.round(sorted[idx]);
+}
+function sleep(ms, signal) {
+    if (ms <= 0 || signal?.aborted)
+        return Promise.resolve();
+    return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+export async function runLoadTest(params) {
+    const profile = params.profile ?? 'steady';
+    const vus = Math.min(Math.max(1, params.virtualUsers), 50);
+    const iters = Math.min(Math.max(1, params.iterationsPerVu), 100);
+    const thinkTimeMs = profile === 'burst-spam' ? 0 : Math.min(Math.max(0, params.thinkTimeMs ?? 0), 10_000);
+    const maxRequests = params.maxRequests !== undefined ? Math.min(Math.max(1, params.maxRequests), 5000) : undefined;
+    const startMs = performance.now();
+    const latencies = [];
+    const statusBreakdown = {};
+    let passedRequests = 0;
+    let failedRequests = 0;
+    let rateLimitedCount = 0;
+    let dispatchedRequests = 0;
+    const rampWindowMs = profile === 'ramp-up' ? Math.min(2000, vus * 40) : 0;
+    const spikeBaselineVUs = Math.max(1, Math.floor(vus / 3));
+    const spikeDelayMs = profile === 'spike' ? Math.min(1200, Math.max(150, iters * 40)) : 0;
+    await Promise.all(Array.from({ length: vus }, async (_, vuIdx) => {
+        if (profile === 'ramp-up' && vus > 1 && vuIdx > 0) {
+            await sleep(Math.round((vuIdx / (vus - 1)) * rampWindowMs), params.signal);
+        }
+        else if (profile === 'spike' && vuIdx >= spikeBaselineVUs) {
+            await sleep(spikeDelayMs, params.signal);
+        }
+        const cookieJar = new CookieJar();
+        for (let i = 0; i < iters; i += 1) {
+            if (params.signal?.aborted)
+                break;
+            for (let r = 0; r < params.requests.length; r += 1) {
+                if (params.signal?.aborted)
+                    break;
+                if (maxRequests !== undefined) {
+                    if (dispatchedRequests >= maxRequests)
+                        return;
+                    dispatchedRequests += 1;
+                }
+                const req = params.requests[r];
+                const result = await prepareAndExecuteHttpRequest({
+                    runId: `${params.runId}-vu${vuIdx + 1}-i${i + 1}-r${r + 1}`,
+                    request: req,
+                    scopes: params.scopes,
+                    workspaceAuth: params.workspaceAuth,
+                    collectionAuth: params.collectionAuth,
+                    executionMode: 'backend-runner',
+                    cookieJar,
+                    signal: params.signal,
+                    allowUrlHost: params.allowUrlHost,
+                });
+                latencies.push(result.timings.totalMs);
+                const statusKey = result.statusCode ? String(result.statusCode) : 'error';
+                statusBreakdown[statusKey] = (statusBreakdown[statusKey] ?? 0) + 1;
+                if (result.statusCode === 429) {
+                    rateLimitedCount += 1;
+                }
+                if (result.status === 'completed' && result.assertions.every((a) => a.passed)) {
+                    passedRequests += 1;
+                }
+                else {
+                    failedRequests += 1;
+                }
+            }
+            if (thinkTimeMs > 0 && i + 1 < iters) {
+                await sleep(thinkTimeMs, params.signal);
+            }
+        }
+    }));
+    const durationMs = Math.max(1, Math.round(performance.now() - startMs));
+    const totalRequests = passedRequests + failedRequests;
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const avg = sorted.length > 0 ? Math.round(sorted.reduce((a, b) => a + b, 0) / sorted.length) : 0;
+    const latencyMs = {
+        min: sorted.length > 0 ? Math.round(sorted[0]) : 0,
+        avg,
+        p50: percentile(sorted, 50),
+        p95: percentile(sorted, 95),
+        p99: percentile(sorted, 99),
+        max: sorted.length > 0 ? Math.round(sorted[sorted.length - 1]) : 0,
+    };
+    const passRate = totalRequests > 0 ? (passedRequests / totalRequests) * 100 : 100;
+    const slaFailures = [];
+    if (params.maxP95Ms !== undefined && latencyMs.p95 > params.maxP95Ms) {
+        slaFailures.push(`p95 latency ${latencyMs.p95}ms exceeded SLA ${params.maxP95Ms}ms`);
+    }
+    if (params.minPassRate !== undefined && passRate < params.minPassRate) {
+        slaFailures.push(`Pass rate ${passRate.toFixed(1)}% below SLA ${params.minPassRate}%`);
+    }
+    return {
+        runId: params.runId,
+        profile,
+        virtualUsers: vus,
+        totalRequests,
+        passedRequests,
+        failedRequests,
+        rateLimitedCount,
+        statusBreakdown,
+        durationMs,
+        rps: Number(((totalRequests / durationMs) * 1000).toFixed(2)),
+        latencyMs,
+        slaPassed: slaFailures.length === 0,
+        slaFailures,
+    };
+}
+//# sourceMappingURL=index.js.map

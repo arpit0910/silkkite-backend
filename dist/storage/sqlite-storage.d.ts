@@ -1,0 +1,479 @@
+import { type Collection, type Environment, type Folder, type RequestDefinition, type RunResult, type SavedExample, type SyncOperation, type Workspace } from '../contracts/index.js';
+export declare class ConflictError extends Error {
+    readonly code = "VERSION_CONFLICT";
+    readonly serverVersion: number;
+    readonly expectedVersion: number;
+    readonly serverState?: unknown;
+    constructor(entityType: string, id: string, expectedVersion: number, serverVersion: number, serverState?: unknown);
+}
+export declare class SqliteStorage {
+    private readonly db;
+    constructor(dbPath: string);
+    private runMigrations;
+    close(): void;
+    listWorkspaces(): Workspace[];
+    upsertWorkspace(ws: Workspace): Workspace;
+    listCollections(workspaceId: string): Collection[];
+    getCollection(id: string): Collection | null;
+    getOrCreateCollectionCode(collectionId: string): string;
+    getCollectionByCode(rawCode: string): Collection | null;
+    linkUserToCollection(userId: string, collectionId: string): void;
+    unlinkUserFromCollection(userId: string, collectionId: string): boolean;
+    isUserLinkedToCollection(userId: string, collectionId: string): boolean;
+    listCollectionJoinedUsers(collectionId: string): Array<{
+        userId: string;
+        email: string;
+        displayName: string;
+        joinedAt: string;
+    }>;
+    listLinkedCollectionsForUser(userId: string): Collection[];
+    saveCollection(collection: Collection, expectedVersion?: number): Collection;
+    deleteCollection(id: string): boolean;
+    listFolders(collectionId: string): Folder[];
+    getFolder(id: string): Folder | null;
+    private mapFolderRow;
+    saveFolder(folder: Folder, expectedVersion?: number): Folder;
+    deleteFolder(id: string): boolean;
+    listRequests(collectionId: string): RequestDefinition[];
+    getRequest(id: string): RequestDefinition | null;
+    private mapRequestRow;
+    saveRequest(reqDef: RequestDefinition, expectedVersion?: number): RequestDefinition;
+    deleteRequest(id: string): boolean;
+    listEnvironments(workspaceId: string): Environment[];
+    saveEnvironment(env: Environment): Environment;
+    deleteEnvironment(id: string): boolean;
+    listExamples(requestId: string): SavedExample[];
+    saveExample(example: SavedExample): SavedExample;
+    getExample(id: string): SavedExample | null;
+    deleteExample(id: string): boolean;
+    recordRunHistory(workspaceId: string, result: RunResult): void;
+    listRunHistory(workspaceId: string, limit?: number): RunResult[];
+    enqueueSyncOperation(op: SyncOperation): void;
+    private recordTombstone;
+    createUser(user: {
+        id: string;
+        email: string;
+        displayName: string;
+        passwordHash: string;
+        createdAt: string;
+    }): void;
+    findUserByEmail(email: string): {
+        id: string;
+        email: string;
+        displayName: string;
+        passwordHash: string;
+        createdAt: string;
+    } | null;
+    updateUserPassword(userId: string, passwordHash: string): void;
+    createPasswordReset(reset: {
+        id: string;
+        userId: string;
+        email: string;
+        tokenHash: string;
+        expiresAt: string;
+        createdAt: string;
+    }): void;
+    findValidPasswordResetByTokenHash(tokenHash: string, nowIso: string): {
+        id: string;
+        userId: string;
+        email: string;
+        expiresAt: string;
+    } | null;
+    markPasswordResetUsed(id: string, usedAt: string): void;
+    upsertOrganisation(org: {
+        id: string;
+        name: string;
+        slug: string;
+        createdAt: string;
+    }): void;
+    listOrganisations(): Array<{
+        id: string;
+        name: string;
+        slug: string;
+        createdAt: string;
+    }>;
+    upsertOrgMember(member: {
+        id: string;
+        organisationId: string;
+        userId: string;
+        email: string;
+        displayName: string;
+        role: string;
+        createdAt: string;
+    }): void;
+    listOrgMembers(): Array<{
+        id: string;
+        organisationId: string;
+        userId: string;
+        email: string;
+        displayName: string;
+        role: string;
+        createdAt: string;
+    }>;
+    createInvitation(inv: {
+        id: string;
+        organisationId: string;
+        email: string;
+        role: string;
+        token: string;
+        invitedBy: string;
+        createdAt: string;
+    }): void;
+    listInvitations(organisationId: string): Array<{
+        id: string;
+        organisationId: string;
+        email: string;
+        role: string;
+        token: string;
+        invitedBy: string;
+        status: string;
+        createdAt: string;
+    }>;
+    findInvitationByToken(token: string): {
+        id: string;
+        organisationId: string;
+        email: string;
+        role: string;
+        token: string;
+        invitedBy: string;
+        status: string;
+        createdAt: string;
+    } | null;
+    markInvitationAccepted(id: string): void;
+    deleteInvitation(organisationId: string, id: string): boolean;
+    saveMonitor(m: {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        name: string;
+        intervalMinutes: number;
+        enabled: boolean;
+        lastRunAt?: string | null;
+        lastStatus?: string | null;
+        createdAt: string;
+    }): void;
+    listMonitors(workspaceId: string): Array<{
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        name: string;
+        intervalMinutes: number;
+        enabled: boolean;
+        lastRunAt: string | null;
+        lastStatus: string | null;
+        createdAt: string;
+    }>;
+    deleteMonitor(workspaceId: string, id: string): boolean;
+    recordRevision(rev: {
+        id: string;
+        workspaceId: string;
+        entityType: string;
+        entityId: string;
+        version: number;
+        snapshotJson: string;
+        authorEmail: string;
+        createdAt: string;
+    }): void;
+    listRevisions(entityId: string): Array<{
+        id: string;
+        version: number;
+        authorEmail: string;
+        createdAt: string;
+        snapshot: unknown;
+    }>;
+    addComment(c: {
+        id: string;
+        workspaceId: string;
+        requestId: string;
+        authorEmail: string;
+        body: string;
+        createdAt: string;
+    }): void;
+    listComments(requestId: string): Array<{
+        id: string;
+        requestId: string;
+        authorEmail: string;
+        body: string;
+        createdAt: string;
+    }>;
+    deleteComment(workspaceId: string, id: string): boolean;
+    createShareLink(link: {
+        token: string;
+        workspaceId: string;
+        collectionId: string;
+        createdBy: string;
+        createdAt: string;
+        config?: Record<string, unknown>;
+    }): void;
+    findShareLink(token: string): {
+        token: string;
+        workspaceId: string;
+        collectionId: string;
+        createdBy: string;
+        createdAt: string;
+        config?: Record<string, unknown>;
+    } | null;
+    listApiSpecs(workspaceId: string): Array<{
+        id: string;
+        workspaceId: string;
+        name: string;
+        format: 'yaml' | 'json';
+        content: string;
+        version: number;
+        updatedAt: string;
+        updatedBy: string;
+    }>;
+    getApiSpec(id: string): {
+        id: string;
+        workspaceId: string;
+        name: string;
+        format: "json" | "yaml";
+        content: string;
+        version: number;
+        updatedAt: string;
+        updatedBy: string;
+    } | null;
+    upsertApiSpec(spec: {
+        id: string;
+        workspaceId: string;
+        name: string;
+        format: 'yaml' | 'json';
+        content: string;
+        version: number;
+        updatedAt: string;
+        updatedBy: string;
+    }): {
+        id: string;
+        workspaceId: string;
+        name: string;
+        format: "yaml" | "json";
+        content: string;
+        version: number;
+        updatedAt: string;
+        updatedBy: string;
+    };
+    deleteApiSpec(id: string): boolean;
+    getOrgSsoScim(organisationId: string): Record<string, unknown> | null;
+    findOrgByScimToken(token: string): {
+        organisationId: string;
+        config: Record<string, unknown>;
+    } | null;
+    upsertOrgSsoScim(organisationId: string, config: Record<string, unknown>): void;
+    listScimGroups(organisationId: string): Array<{
+        id: string;
+        organisationId: string;
+        displayName: string;
+        role: string;
+        memberUserIds: string[];
+        createdAt: string;
+    }>;
+    upsertScimGroup(group: {
+        id: string;
+        organisationId: string;
+        displayName: string;
+        role: string;
+        memberUserIds: string[];
+        createdAt: string;
+    }): {
+        id: string;
+        organisationId: string;
+        displayName: string;
+        role: string;
+        memberUserIds: string[];
+        createdAt: string;
+    };
+    deleteScimGroup(organisationId: string, id: string): boolean;
+    listGitConnections(workspaceId: string): {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        provider: "github" | "gitlab" | "bitbucket";
+        repoUrl: string;
+        branch: string;
+        filePath: string;
+        hasToken: boolean;
+        token: string;
+        lastSyncedAt: string | null;
+        lastCommitSha: string | null;
+        lastSyncedContent: string | null;
+        createdAt: string;
+    }[];
+    getGitConnection(id: string): {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        provider: "github" | "gitlab" | "bitbucket";
+        repoUrl: string;
+        branch: string;
+        filePath: string;
+        token: string;
+        lastSyncedAt: string | null;
+        lastCommitSha: string | null;
+        lastSyncedContent: string | null;
+        createdAt: string;
+    } | null;
+    upsertGitConnection(conn: {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        provider: 'github' | 'gitlab' | 'bitbucket';
+        repoUrl: string;
+        branch: string;
+        filePath: string;
+        token: string;
+        lastSyncedAt?: string | null;
+        lastCommitSha?: string | null;
+        lastSyncedContent?: string | null;
+        createdAt: string;
+    }): {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        provider: "github" | "gitlab" | "bitbucket";
+        repoUrl: string;
+        branch: string;
+        filePath: string;
+        token: string;
+        lastSyncedAt?: string | null;
+        lastCommitSha?: string | null;
+        lastSyncedContent?: string | null;
+        createdAt: string;
+    };
+    deleteGitConnection(id: string): boolean;
+    listRunnerNodes(workspaceId: string): {
+        id: string;
+        workspaceId: string;
+        name: string;
+        region: string;
+        endpointUrl: string;
+        status: string;
+        maxVUs: number;
+        lastHeartbeatAt: string;
+        capabilities: Record<string, unknown>;
+        createdAt: string;
+    }[];
+    upsertRunnerNode(node: {
+        id: string;
+        workspaceId: string;
+        name: string;
+        region: string;
+        endpointUrl: string;
+        status: string;
+        maxVUs: number;
+        lastHeartbeatAt: string;
+        capabilities?: Record<string, unknown>;
+        createdAt: string;
+    }): {
+        id: string;
+        workspaceId: string;
+        name: string;
+        region: string;
+        endpointUrl: string;
+        status: string;
+        maxVUs: number;
+        lastHeartbeatAt: string;
+        capabilities?: Record<string, unknown>;
+        createdAt: string;
+    };
+    deleteRunnerNode(id: string): boolean;
+    listClientCertificates(workspaceId: string): {
+        id: string;
+        workspaceId: string;
+        hostPattern: string;
+        certPem: string | undefined;
+        keyPem: string | undefined;
+        caPem: string | undefined;
+        pfxBase64: string | undefined;
+        passphrase: string | undefined;
+        enabled: boolean;
+        createdAt: string;
+    }[];
+    upsertClientCertificate(cert: {
+        id: string;
+        workspaceId: string;
+        hostPattern: string;
+        certPem?: string;
+        keyPem?: string;
+        caPem?: string;
+        pfxBase64?: string;
+        passphrase?: string;
+        enabled: boolean;
+        createdAt: string;
+    }): {
+        id: string;
+        workspaceId: string;
+        hostPattern: string;
+        certPem?: string;
+        keyPem?: string;
+        caPem?: string;
+        pfxBase64?: string;
+        passphrase?: string;
+        enabled: boolean;
+        createdAt: string;
+    };
+    deleteClientCertificate(id: string): boolean;
+    getOrgGovernancePolicy(organisationId: string): {
+        requireAuth: boolean;
+        requireDescriptions: boolean;
+        requireHttps: boolean;
+        namingConvention: 'any' | 'kebab-case' | 'Title Case';
+        minScore: number;
+        updatedAt?: string;
+    };
+    upsertOrgGovernancePolicy(organisationId: string, policy: {
+        requireAuth: boolean;
+        requireDescriptions: boolean;
+        requireHttps: boolean;
+        namingConvention: 'any' | 'kebab-case' | 'Title Case';
+        minScore: number;
+    }): {
+        updatedAt: string;
+        requireAuth: boolean;
+        requireDescriptions: boolean;
+        requireHttps: boolean;
+        namingConvention: "any" | "kebab-case" | "Title Case";
+        minScore: number;
+    };
+    findUserById(userId: string): {
+        id: string;
+        email: string;
+        displayName: string;
+        createdAt: string;
+    } | null;
+    setActiveSession(userId: string, sessionId: string, deviceLabel?: string): void;
+    getActiveSession(userId: string): {
+        sessionId: string;
+        deviceLabel: string | null;
+        updatedAt: string;
+    } | null;
+    clearActiveSession(userId: string): void;
+    createPersonalAccessToken(pat: {
+        id: string;
+        userId: string;
+        organisationId: string;
+        name: string;
+        tokenPrefix: string;
+        tokenHash: string;
+        scopes: string[];
+        expiresAt: string | null;
+        createdAt: string;
+    }): void;
+    listPersonalAccessTokens(userId: string, organisationId: string): Array<{
+        id: string;
+        name: string;
+        tokenPrefix: string;
+        scopes: string[];
+        expiresAt: string | null;
+        lastUsedAt: string | null;
+        createdAt: string;
+        revokedAt: string | null;
+    }>;
+    findValidPersonalAccessTokenByHash(tokenHash: string, nowIso: string): {
+        id: string;
+        userId: string;
+        organisationId: string;
+        scopes: string[];
+    } | null;
+    touchPersonalAccessToken(id: string, nowIso: string): void;
+    revokePersonalAccessToken(id: string, userId: string, nowIso: string): boolean;
+}
