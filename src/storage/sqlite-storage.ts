@@ -746,9 +746,10 @@ export class SqliteStorage {
       const nextVersion = existing.version + 1;
       this.db
         .prepare(
-          `UPDATE folders SET parent_folder_id = ?, name = ?, description = ?, auth_json = ?, scripts_json = ?, sort_order = ?, version = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE folders SET collection_id = ?, parent_folder_id = ?, name = ?, description = ?, auth_json = ?, scripts_json = ?, sort_order = ?, version = ?, updated_at = ? WHERE id = ?`,
         )
         .run(
+          parsed.collectionId,
           parsed.parentFolderId,
           parsed.name,
           parsed.description,
@@ -759,6 +760,28 @@ export class SqliteStorage {
           now,
           parsed.id,
         );
+      if (existing.collectionId !== parsed.collectionId) {
+        const allFolders = this.listFolders(existing.collectionId);
+        const descendantIds = new Set<string>([parsed.id]);
+        let added = true;
+        while (added) {
+          added = false;
+          for (const f of allFolders) {
+            if (f.parentFolderId && descendantIds.has(f.parentFolderId) && !descendantIds.has(f.id)) {
+              descendantIds.add(f.id);
+              added = true;
+            }
+          }
+        }
+        const updateChildFolder = this.db.prepare('UPDATE folders SET collection_id = ?, updated_at = ? WHERE id = ?');
+        const updateChildReq = this.db.prepare('UPDATE requests SET collection_id = ?, updated_at = ? WHERE folder_id = ?');
+        for (const fid of descendantIds) {
+          if (fid !== parsed.id) {
+            updateChildFolder.run(parsed.collectionId, now, fid);
+          }
+          updateChildReq.run(parsed.collectionId, now, fid);
+        }
+      }
       return { ...parsed, version: nextVersion, createdAt: existing.createdAt, updatedAt: now };
     }
     const createdAt = parsed.createdAt ?? now;
