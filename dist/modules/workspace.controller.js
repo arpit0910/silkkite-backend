@@ -68,6 +68,27 @@ let WorkspaceController = class WorkspaceController {
         this.store.workspaceOrgIndex.set(saved.id, saved.organisationId);
         return saved;
     }
+    exportWorkspaceBackup(req, id) {
+        const ws = this.store.getWorkspaceForOrg(id, req.authUser.organisationId);
+        if (!ws) {
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        }
+        const collections = this.store.sqlite.listCollections(ws.id);
+        const folders = collections.flatMap((c) => this.store.sqlite.listFolders(c.id));
+        const requests = collections.flatMap((c) => this.store.sqlite.listRequests(c.id));
+        const environments = this.store.sqlite.listEnvironments(ws.id);
+        const examples = requests.flatMap((r) => this.store.sqlite.listExamples(r.id));
+        return {
+            format: 'silkkite-workspace-backup-v1',
+            exportedAt: new Date().toISOString(),
+            workspace: ws,
+            collections,
+            folders,
+            requests,
+            environments,
+            examples,
+        };
+    }
     listCollections(req, workspaceId) {
         if (!req.headers.authorization?.startsWith('Bearer ')) {
             throw new UnauthorizedException({
@@ -1433,6 +1454,15 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "updateWorkspace", null);
+__decorate([
+    Get('workspaces/:id/backup'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "exportWorkspaceBackup", null);
 __decorate([
     Get('collections'),
     __param(0, Req()),

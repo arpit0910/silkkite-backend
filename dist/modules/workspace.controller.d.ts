@@ -208,6 +208,442 @@ export declare class WorkspaceController {
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
+    exportWorkspaceBackup(req: AuthedRequest, id: string): {
+        format: string;
+        exportedAt: string;
+        workspace: {
+            id: string;
+            name: string;
+            version: number;
+            organisationId: string;
+            projectId: string;
+            visibility: "private" | "team" | "organisation";
+            defaultAuth: {
+                type: "inherit";
+            } | {
+                type: "none";
+            } | {
+                type: "basic";
+                username: string;
+                password: string;
+            } | {
+                type: "bearer";
+                token: string;
+                prefix: string;
+            } | {
+                value: string;
+                type: "apikey";
+                key: string;
+                in: "query" | "header";
+            } | {
+                type: "oauth2";
+                grantType: "authorization_code_pkce" | "client_credentials";
+                accessToken: string;
+                tokenUrl: string;
+                authorizationUrl: string;
+                clientId: string;
+                scope: string;
+                headerPrefix: string;
+                clientSecretRef?: string | undefined;
+            } | {
+                type: "awsv4";
+                accessKeyId: string;
+                secretAccessKey: string;
+                sessionToken: string;
+                region: string;
+                service: string;
+            } | {
+                type: "oauth1";
+                token: string;
+                consumerKey: string;
+                consumerSecret: string;
+                tokenSecret: string;
+            } | {
+                type: "digest";
+                username: string;
+                password: string;
+                challengeHeader: string;
+            } | {
+                type: "ntlm";
+                username: string;
+                password: string;
+                domain: string;
+                workstation: string;
+            } | {
+                type: "hawk";
+                authId: string;
+                authKey: string;
+                algorithm: "sha256" | "sha1";
+            };
+            createdAt?: string | undefined;
+            updatedAt?: string | undefined;
+        };
+        collections: {
+            id: string;
+            description: string;
+            variables: {
+                value: string;
+                id: string;
+                key: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
+            workspaceId: string;
+            name: string;
+            auth: {
+                type: "inherit";
+            } | {
+                type: "none";
+            } | {
+                type: "basic";
+                username: string;
+                password: string;
+            } | {
+                type: "bearer";
+                token: string;
+                prefix: string;
+            } | {
+                value: string;
+                type: "apikey";
+                key: string;
+                in: "query" | "header";
+            } | {
+                type: "oauth2";
+                grantType: "authorization_code_pkce" | "client_credentials";
+                accessToken: string;
+                tokenUrl: string;
+                authorizationUrl: string;
+                clientId: string;
+                scope: string;
+                headerPrefix: string;
+                clientSecretRef?: string | undefined;
+            } | {
+                type: "awsv4";
+                accessKeyId: string;
+                secretAccessKey: string;
+                sessionToken: string;
+                region: string;
+                service: string;
+            } | {
+                type: "oauth1";
+                token: string;
+                consumerKey: string;
+                consumerSecret: string;
+                tokenSecret: string;
+            } | {
+                type: "digest";
+                username: string;
+                password: string;
+                challengeHeader: string;
+            } | {
+                type: "ntlm";
+                username: string;
+                password: string;
+                domain: string;
+                workstation: string;
+            } | {
+                type: "hawk";
+                authId: string;
+                authKey: string;
+                algorithm: "sha256" | "sha1";
+            };
+            scripts: {
+                preRequest: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+                postResponse: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+            };
+            sortOrder: number;
+            version: number;
+            createdAt?: string | undefined;
+            updatedAt?: string | undefined;
+        }[];
+        folders: {
+            id: string;
+            description: string;
+            workspaceId: string;
+            collectionId: string;
+            name: string;
+            auth: {
+                type: "inherit";
+            } | {
+                type: "none";
+            } | {
+                type: "basic";
+                username: string;
+                password: string;
+            } | {
+                type: "bearer";
+                token: string;
+                prefix: string;
+            } | {
+                value: string;
+                type: "apikey";
+                key: string;
+                in: "query" | "header";
+            } | {
+                type: "oauth2";
+                grantType: "authorization_code_pkce" | "client_credentials";
+                accessToken: string;
+                tokenUrl: string;
+                authorizationUrl: string;
+                clientId: string;
+                scope: string;
+                headerPrefix: string;
+                clientSecretRef?: string | undefined;
+            } | {
+                type: "awsv4";
+                accessKeyId: string;
+                secretAccessKey: string;
+                sessionToken: string;
+                region: string;
+                service: string;
+            } | {
+                type: "oauth1";
+                token: string;
+                consumerKey: string;
+                consumerSecret: string;
+                tokenSecret: string;
+            } | {
+                type: "digest";
+                username: string;
+                password: string;
+                challengeHeader: string;
+            } | {
+                type: "ntlm";
+                username: string;
+                password: string;
+                domain: string;
+                workstation: string;
+            } | {
+                type: "hawk";
+                authId: string;
+                authKey: string;
+                algorithm: "sha256" | "sha1";
+            };
+            scripts: {
+                preRequest: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+                postResponse: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+            };
+            sortOrder: number;
+            version: number;
+            parentFolderId: string | null;
+            createdAt?: string | undefined;
+            updatedAt?: string | undefined;
+        }[];
+        requests: {
+            id: string;
+            workspaceId: string;
+            collectionId: string;
+            folderId: string | null;
+            name: string;
+            protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
+            method: string;
+            urlTemplate: string;
+            queryParams: {
+                value: string;
+                id: string;
+                key: string;
+                enabled: boolean;
+                description?: string | undefined;
+            }[];
+            headers: {
+                value: string;
+                id: string;
+                key: string;
+                enabled: boolean;
+                description?: string | undefined;
+            }[];
+            auth: {
+                type: "inherit";
+            } | {
+                type: "none";
+            } | {
+                type: "basic";
+                username: string;
+                password: string;
+            } | {
+                type: "bearer";
+                token: string;
+                prefix: string;
+            } | {
+                value: string;
+                type: "apikey";
+                key: string;
+                in: "query" | "header";
+            } | {
+                type: "oauth2";
+                grantType: "authorization_code_pkce" | "client_credentials";
+                accessToken: string;
+                tokenUrl: string;
+                authorizationUrl: string;
+                clientId: string;
+                scope: string;
+                headerPrefix: string;
+                clientSecretRef?: string | undefined;
+            } | {
+                type: "awsv4";
+                accessKeyId: string;
+                secretAccessKey: string;
+                sessionToken: string;
+                region: string;
+                service: string;
+            } | {
+                type: "oauth1";
+                token: string;
+                consumerKey: string;
+                consumerSecret: string;
+                tokenSecret: string;
+            } | {
+                type: "digest";
+                username: string;
+                password: string;
+                challengeHeader: string;
+            } | {
+                type: "ntlm";
+                username: string;
+                password: string;
+                domain: string;
+                workstation: string;
+            } | {
+                type: "hawk";
+                authId: string;
+                authKey: string;
+                algorithm: "sha256" | "sha1";
+            };
+            body: {
+                mode: "none";
+            } | {
+                mode: "raw";
+                raw: string;
+                language: "text" | "json" | "xml" | "html" | "javascript";
+            } | {
+                entries: {
+                    value: string;
+                    id: string;
+                    key: string;
+                    enabled: boolean;
+                    description?: string | undefined;
+                }[];
+                mode: "urlencoded";
+            } | {
+                entries: ({
+                    value: string;
+                    id: string;
+                    key: string;
+                    enabled: boolean;
+                    fieldType: "text";
+                    description?: string | undefined;
+                    contentType?: string | undefined;
+                } | {
+                    id: string;
+                    key: string;
+                    enabled: boolean;
+                    fieldType: "file";
+                    fileName: string;
+                    description?: string | undefined;
+                    filePath?: string | undefined;
+                    contentBase64?: string | undefined;
+                    mimeType?: string | undefined;
+                })[];
+                mode: "multipart";
+            } | {
+                fileName: string;
+                mimeType: string;
+                mode: "binary";
+                filePath?: string | undefined;
+                contentBase64?: string | undefined;
+            } | {
+                mode: "graphql";
+                query: string;
+                variables: string;
+            };
+            scripts: {
+                preRequest: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+                postResponse: {
+                    code: string;
+                    approved: boolean;
+                    importedFrom?: string | undefined;
+                };
+            };
+            settings: {
+                timeoutMs: number;
+                followRedirects: boolean;
+                maxRedirects: number;
+                verifyTls: boolean;
+                decompress: boolean;
+                maxResponseBytes: number;
+                preserveHeaderOrder: boolean;
+                engine: "auto" | "undici" | "node-http";
+                sendCookies: boolean;
+                storeCookies: boolean;
+                forwardAuthOnCrossOriginRedirect: boolean;
+                retryCount?: number | undefined;
+                retryDelayMs?: number | undefined;
+            };
+            documentation: string;
+            sortOrder: number;
+            version: number;
+            createdAt?: string | undefined;
+            updatedAt?: string | undefined;
+        }[];
+        environments: {
+            id: string;
+            variables: {
+                value: string;
+                id: string;
+                key: string;
+                enabled: boolean;
+                isSecret: boolean;
+                description?: string | undefined;
+                secretRef?: string | undefined;
+                localOverride?: string | undefined;
+            }[];
+            workspaceId: string;
+            name: string;
+            version: number;
+            isActive: boolean;
+            createdAt?: string | undefined;
+            updatedAt?: string | undefined;
+        }[];
+        examples: {
+            id: string;
+            workspaceId: string;
+            name: string;
+            headers: {
+                value: string;
+                id: string;
+                key: string;
+                enabled: boolean;
+                description?: string | undefined;
+            }[];
+            body: string;
+            version: number;
+            requestId: string;
+            statusCode: number;
+            statusText: string;
+            createdAt?: string | undefined;
+        }[];
+    };
     listCollections(req: AuthedRequest, workspaceId?: string): {
         items: ({
             id: string;
@@ -530,6 +966,8 @@ export declare class WorkspaceController {
                 sendCookies: boolean;
                 storeCookies: boolean;
                 forwardAuthOnCrossOriginRedirect: boolean;
+                retryCount?: number | undefined;
+                retryDelayMs?: number | undefined;
             };
             documentation: string;
             sortOrder: number;
@@ -1340,6 +1778,8 @@ export declare class WorkspaceController {
             sendCookies: boolean;
             storeCookies: boolean;
             forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         };
         documentation: string;
         sortOrder: number;
@@ -1498,6 +1938,8 @@ export declare class WorkspaceController {
             sendCookies: boolean;
             storeCookies: boolean;
             forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         };
         documentation: string;
         sortOrder: number;

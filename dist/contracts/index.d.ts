@@ -514,6 +514,8 @@ export declare const RequestSettingsSchema: z.ZodObject<{
     sendCookies: z.ZodDefault<z.ZodBoolean>;
     storeCookies: z.ZodDefault<z.ZodBoolean>;
     forwardAuthOnCrossOriginRedirect: z.ZodDefault<z.ZodBoolean>;
+    retryCount: z.ZodOptional<z.ZodNumber>;
+    retryDelayMs: z.ZodOptional<z.ZodNumber>;
 }, "strip", z.ZodTypeAny, {
     timeoutMs: number;
     followRedirects: boolean;
@@ -526,6 +528,8 @@ export declare const RequestSettingsSchema: z.ZodObject<{
     sendCookies: boolean;
     storeCookies: boolean;
     forwardAuthOnCrossOriginRedirect: boolean;
+    retryCount?: number | undefined;
+    retryDelayMs?: number | undefined;
 }, {
     timeoutMs?: number | undefined;
     followRedirects?: boolean | undefined;
@@ -538,6 +542,8 @@ export declare const RequestSettingsSchema: z.ZodObject<{
     sendCookies?: boolean | undefined;
     storeCookies?: boolean | undefined;
     forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+    retryCount?: number | undefined;
+    retryDelayMs?: number | undefined;
 }>;
 export declare const RequestDefinitionSchema: z.ZodObject<{
     id: z.ZodString;
@@ -1004,6 +1010,8 @@ export declare const RequestDefinitionSchema: z.ZodObject<{
         sendCookies: z.ZodDefault<z.ZodBoolean>;
         storeCookies: z.ZodDefault<z.ZodBoolean>;
         forwardAuthOnCrossOriginRedirect: z.ZodDefault<z.ZodBoolean>;
+        retryCount: z.ZodOptional<z.ZodNumber>;
+        retryDelayMs: z.ZodOptional<z.ZodNumber>;
     }, "strip", z.ZodTypeAny, {
         timeoutMs: number;
         followRedirects: boolean;
@@ -1016,6 +1024,8 @@ export declare const RequestDefinitionSchema: z.ZodObject<{
         sendCookies: boolean;
         storeCookies: boolean;
         forwardAuthOnCrossOriginRedirect: boolean;
+        retryCount?: number | undefined;
+        retryDelayMs?: number | undefined;
     }, {
         timeoutMs?: number | undefined;
         followRedirects?: boolean | undefined;
@@ -1028,6 +1038,8 @@ export declare const RequestDefinitionSchema: z.ZodObject<{
         sendCookies?: boolean | undefined;
         storeCookies?: boolean | undefined;
         forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+        retryCount?: number | undefined;
+        retryDelayMs?: number | undefined;
     }>>;
     documentation: z.ZodDefault<z.ZodString>;
     sortOrder: z.ZodDefault<z.ZodNumber>;
@@ -1185,6 +1197,8 @@ export declare const RequestDefinitionSchema: z.ZodObject<{
         sendCookies: boolean;
         storeCookies: boolean;
         forwardAuthOnCrossOriginRedirect: boolean;
+        retryCount?: number | undefined;
+        retryDelayMs?: number | undefined;
     };
     documentation: string;
     sortOrder: number;
@@ -1342,6 +1356,8 @@ export declare const RequestDefinitionSchema: z.ZodObject<{
         sendCookies?: boolean | undefined;
         storeCookies?: boolean | undefined;
         forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+        retryCount?: number | undefined;
+        retryDelayMs?: number | undefined;
     } | undefined;
     documentation?: string | undefined;
     sortOrder?: number | undefined;
@@ -4048,6 +4064,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies: z.ZodDefault<z.ZodBoolean>;
             storeCookies: z.ZodDefault<z.ZodBoolean>;
             forwardAuthOnCrossOriginRedirect: z.ZodDefault<z.ZodBoolean>;
+            retryCount: z.ZodOptional<z.ZodNumber>;
+            retryDelayMs: z.ZodOptional<z.ZodNumber>;
         }, "strip", z.ZodTypeAny, {
             timeoutMs: number;
             followRedirects: boolean;
@@ -4060,6 +4078,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies: boolean;
             storeCookies: boolean;
             forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         }, {
             timeoutMs?: number | undefined;
             followRedirects?: boolean | undefined;
@@ -4072,6 +4092,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies?: boolean | undefined;
             storeCookies?: boolean | undefined;
             forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         }>>;
         documentation: z.ZodDefault<z.ZodString>;
         sortOrder: z.ZodDefault<z.ZodNumber>;
@@ -4229,6 +4251,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies: boolean;
             storeCookies: boolean;
             forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         };
         documentation: string;
         sortOrder: number;
@@ -4386,6 +4410,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies?: boolean | undefined;
             storeCookies?: boolean | undefined;
             forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         } | undefined;
         documentation?: string | undefined;
         sortOrder?: number | undefined;
@@ -4803,6 +4829,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies: boolean;
             storeCookies: boolean;
             forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         };
         documentation: string;
         sortOrder: number;
@@ -5050,6 +5078,8 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
             sendCookies?: boolean | undefined;
             storeCookies?: boolean | undefined;
             forwardAuthOnCrossOriginRedirect?: boolean | undefined;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
         } | undefined;
         documentation?: string | undefined;
         sortOrder?: number | undefined;

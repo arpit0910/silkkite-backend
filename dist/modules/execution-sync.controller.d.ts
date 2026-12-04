@@ -563,6 +563,8 @@ export declare class ExecutionAndSyncController {
                         sendCookies: boolean;
                         storeCookies: boolean;
                         forwardAuthOnCrossOriginRedirect: boolean;
+                        retryCount?: number | undefined;
+                        retryDelayMs?: number | undefined;
                     };
                     documentation: string;
                     sortOrder: number;
@@ -930,6 +932,8 @@ export declare class ExecutionAndSyncController {
                         sendCookies: boolean;
                         storeCookies: boolean;
                         forwardAuthOnCrossOriginRedirect: boolean;
+                        retryCount?: number | undefined;
+                        retryDelayMs?: number | undefined;
                     };
                     documentation: string;
                     sortOrder: number;

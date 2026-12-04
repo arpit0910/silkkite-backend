@@ -126,6 +126,30 @@ export class WorkspaceController {
     return saved;
   }
 
+  @Get('workspaces/:id/backup')
+  @RequireRole('ADMIN')
+  exportWorkspaceBackup(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const ws = this.store.getWorkspaceForOrg(id, req.authUser.organisationId);
+    if (!ws) {
+      throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    }
+    const collections = this.store.sqlite.listCollections(ws.id);
+    const folders = collections.flatMap((c) => this.store.sqlite.listFolders(c.id));
+    const requests = collections.flatMap((c) => this.store.sqlite.listRequests(c.id));
+    const environments = this.store.sqlite.listEnvironments(ws.id);
+    const examples = requests.flatMap((r) => this.store.sqlite.listExamples(r.id));
+    return {
+      format: 'silkkite-workspace-backup-v1',
+      exportedAt: new Date().toISOString(),
+      workspace: ws,
+      collections,
+      folders,
+      requests,
+      environments,
+      examples,
+    };
+  }
+
   @Get('collections')
   listCollections(@Req() req: AuthedRequest, @Query('workspaceId') workspaceId?: string) {
     if (!req.headers.authorization?.startsWith('Bearer ')) {

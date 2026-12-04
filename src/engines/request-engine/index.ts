@@ -461,24 +461,47 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
           options.clientCertificates ?? this.defaultOptions.clientCertificates,
         );
         const useNodeHttp = Boolean(matchedCert) || shouldUseNodeHttp(hopHeaders, request.settings);
-        hopResponse = useNodeHttp
-          ? await dispatchWithNodeHttp(
-              currentUrl,
-              currentMethod,
-              hopHeaders,
-              currentBody,
-              request.settings,
-              context.signal,
-              matchedCert,
-            )
-          : await dispatchWithUndici(
-              currentUrl,
-              currentMethod,
-              hopHeaders,
-              currentBody,
-              request.settings,
-              context.signal,
-            );
+        const maxRetries = Math.min(5, Math.max(0, request.settings.retryCount ?? 0));
+        const retryDelayMs = Math.min(30_000, Math.max(100, request.settings.retryDelayMs ?? 500));
+        const dispatchOnce = () =>
+          useNodeHttp
+            ? dispatchWithNodeHttp(
+                currentUrl,
+                currentMethod,
+                hopHeaders,
+                currentBody,
+                request.settings,
+                context.signal,
+                matchedCert,
+              )
+            : dispatchWithUndici(
+                currentUrl,
+                currentMethod,
+                hopHeaders,
+                currentBody,
+                request.settings,
+                context.signal,
+              );
+
+        let attempt = 0;
+        while (true) {
+          try {
+            hopResponse = await dispatchOnce();
+            if (hopResponse.statusCode >= 500 && attempt < maxRetries && !context.signal.aborted) {
+              attempt += 1;
+              await raceWithAbort(new Promise((r) => setTimeout(r, retryDelayMs)), context.signal);
+              continue;
+            }
+            break;
+          } catch (err) {
+            if (attempt < maxRetries && !context.signal.aborted) {
+              attempt += 1;
+              await raceWithAbort(new Promise((r) => setTimeout(r, retryDelayMs)), context.signal);
+              continue;
+            }
+            throw err;
+          }
+        }
 
         if (request.settings.storeCookies) {
           const setCookies = hopResponse.headers

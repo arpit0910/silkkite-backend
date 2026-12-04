@@ -162,6 +162,8 @@ export const RequestSettingsSchema = z.object({
   sendCookies: z.boolean().default(true),
   storeCookies: z.boolean().default(true),
   forwardAuthOnCrossOriginRedirect: z.boolean().default(false),
+  retryCount: z.number().int().min(0).max(5).optional(),
+  retryDelayMs: z.number().int().min(100).max(30_000).optional(),
 });
 
 export const RequestDefinitionSchema = z.object({
