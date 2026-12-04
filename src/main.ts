@@ -110,7 +110,7 @@ async function bootstrap() {
     SwaggerModule.setup('api/docs', app, document);
   }
 
-  const port = Number(process.env.PORT ?? 4000);
+  const port = process.env.PORT || 4000;
   await app.listen(port);
   console.log(`Postpecker backend listening on http://localhost:${port}/api/v1`);
 }
