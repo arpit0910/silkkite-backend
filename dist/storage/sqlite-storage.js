@@ -564,6 +564,8 @@ export class SqliteStorage {
         const existing = this.getCollection(parsed.id);
         const now = new Date().toISOString();
         if (existing) {
+            if (existing.workspaceId !== parsed.workspaceId)
+                throw new Error('Collection ownership cannot change');
             if (expectedVersion !== undefined && existing.version !== expectedVersion) {
                 throw new ConflictError('collection', parsed.id, expectedVersion, existing.version);
             }
@@ -720,6 +722,8 @@ export class SqliteStorage {
             documentation: parsed.documentation,
         });
         if (existing) {
+            if (existing.workspaceId !== parsed.workspaceId)
+                throw new Error('Request ownership cannot change');
             if (expectedVersion !== undefined && existing.version !== expectedVersion) {
                 throw new ConflictError('request', parsed.id, expectedVersion, existing.version, existing);
             }
@@ -759,13 +763,21 @@ export class SqliteStorage {
             updatedAt: r.updated_at,
         }));
     }
-    saveEnvironment(env) {
+    getEnvironment(id) {
+        const row = this.db.prepare('SELECT workspace_id FROM environments WHERE id = ?').get(id);
+        return row ? this.listEnvironments(row.workspace_id).find((env) => env.id === id) ?? null : null;
+    }
+    saveEnvironment(env, expectedVersion) {
         const parsed = EnvironmentSchema.parse(env);
         const now = new Date().toISOString();
         const existing = this.db
-            .prepare('SELECT version, created_at FROM environments WHERE id = ?')
+            .prepare('SELECT version, created_at, workspace_id FROM environments WHERE id = ?')
             .get(parsed.id);
         if (existing) {
+            if (existing.workspace_id !== parsed.workspaceId)
+                throw new Error('Environment ownership cannot change');
+            if (expectedVersion !== undefined && expectedVersion !== existing.version)
+                throw new ConflictError('environment', parsed.id, expectedVersion, existing.version);
             const nextVersion = existing.version + 1;
             this.db
                 .prepare(`UPDATE environments SET name = ?, variables_json = ?, is_active = ?, version = ?, updated_at = ? WHERE id = ?`)

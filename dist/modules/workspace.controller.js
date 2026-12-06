@@ -324,6 +324,9 @@ let WorkspaceController = class WorkspaceController {
         const ws = this.store.getWorkspaceForOrg(parsed.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const existing = parsed.id ? this.store.sqlite.getCollection(parsed.id) : null;
+        if (existing && existing.workspaceId !== ws.id)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const saved = this.store.sqlite.saveCollection({ ...parsed, id: parsed.id || newId('col') });
         this.store.appendSyncEvent({
             organisationId: req.authUser.organisationId,
@@ -343,6 +346,8 @@ let WorkspaceController = class WorkspaceController {
         if (!existing)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const bodyObj = (rawBody ?? {});
+        if (bodyObj.workspaceId !== undefined && bodyObj.workspaceId !== existing.workspaceId)
+            throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Collection workspace cannot change' });
         const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
         const merged = CollectionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
         return this.store.sqlite.saveCollection(merged, expectedVersion);
@@ -399,6 +404,9 @@ let WorkspaceController = class WorkspaceController {
         const col = this.store.getCollectionForOrg(parsed.collectionId, req.authUser.organisationId);
         if (!col)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const existing = parsed.id ? this.store.sqlite.getRequest(parsed.id) : null;
+        if (existing && existing.workspaceId !== col.workspaceId)
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
         const saved = this.store.sqlite.saveRequest({ ...parsed, id: parsed.id || newId('req'), workspaceId: col.workspaceId });
         this.store.appendSyncEvent({
             organisationId: req.authUser.organisationId,
@@ -418,6 +426,17 @@ let WorkspaceController = class WorkspaceController {
         if (!existing)
             throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
         const bodyObj = (rawBody ?? {});
+        if (bodyObj.workspaceId !== undefined && bodyObj.workspaceId !== existing.workspaceId)
+            throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Request workspace cannot change' });
+        const targetCollectionId = typeof bodyObj.collectionId === 'string' ? bodyObj.collectionId : existing.collectionId;
+        const targetCollection = this.store.getCollectionForOrg(targetCollectionId, req.authUser.organisationId);
+        if (!targetCollection || targetCollection.workspaceId !== existing.workspaceId)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        if (bodyObj.folderId) {
+            const folder = this.store.getFolderForOrg(String(bodyObj.folderId), req.authUser.organisationId);
+            if (!folder || folder.collectionId !== targetCollectionId)
+                throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
+        }
         const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
         const merged = RequestDefinitionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
         const saved = this.store.sqlite.saveRequest(merged, expectedVersion);
@@ -577,11 +596,14 @@ let WorkspaceController = class WorkspaceController {
         return { items: this.store.sqlite.listEnvironments(targetWs.id) };
     }
     saveEnvironment(req, rawBody) {
-        const parsed = EnvironmentSchema.partial({ id: true }).parse(rawBody);
+        const parsed = EnvironmentSchema.partial({ id: true }).extend({ expectedVersion: z.number().int().min(1).optional() }).parse(rawBody);
         const ws = this.store.getWorkspaceForOrg(parsed.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-        return this.store.sqlite.saveEnvironment({ ...parsed, id: parsed.id || newId('env') });
+        const existing = parsed.id ? this.store.sqlite.getEnvironment(parsed.id) : null;
+        if (existing && existing.workspaceId !== ws.id)
+            throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+        return this.store.sqlite.saveEnvironment({ ...parsed, id: parsed.id || newId('env') }, parsed.expectedVersion);
     }
     deleteEnvironment(req, id, workspaceId) {
         let env = workspaceId

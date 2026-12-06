@@ -982,6 +982,7 @@ export declare class ExecutionAndSyncController {
             totalMs: number;
             byteCount: number;
             bodyText: string | null;
+            truncated: boolean;
             error: string | null;
         }[];
     }>;

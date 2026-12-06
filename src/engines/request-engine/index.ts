@@ -679,18 +679,48 @@ export async function prepareAndExecuteHttpRequest(params: {
       headers?: Record<string, string>;
       body?: string;
     }) => {
-      const targetUrl = new URL(subReq.url);
-      if (params.allowUrlHost) await params.allowUrlHost(targetUrl);
-      const res = await fetch(targetUrl.toString(), {
-        method: subReq.method ?? 'GET',
-        headers: subReq.headers,
-        body: subReq.body,
-        signal,
-      });
-      const bodyText = await res.text();
-      const hdrs: Array<{ key: string; value: string }> = [];
-      res.headers.forEach((value, key) => hdrs.push({ key, value }));
-      return { code: res.status, status: res.statusText, headers: hdrs, bodyText };
+      let targetUrl = new URL(subReq.url);
+      let method = (subReq.method ?? 'GET').toUpperCase();
+      let body = subReq.body;
+      const headers = new Headers(subReq.headers);
+      for (let redirects = 0; ; redirects++) {
+        if (params.allowUrlHost) await params.allowUrlHost(targetUrl);
+        const res = await fetch(targetUrl, { method, headers, body, signal, redirect: 'manual' });
+        const location = res.headers.get('location');
+        if ([301, 302, 303, 307, 308].includes(res.status) && location) {
+          await res.body?.cancel();
+          if (redirects >= params.request.settings.maxRedirects) throw new Error('Script subrequest exceeded the redirect limit');
+          const next = new URL(location, targetUrl);
+          if (next.origin !== targetUrl.origin) {
+            headers.delete('authorization');
+            headers.delete('cookie');
+            headers.delete('proxy-authorization');
+          }
+          if (res.status === 303 || ((res.status === 301 || res.status === 302) && method === 'POST')) {
+            method = 'GET'; body = undefined; headers.delete('content-type'); headers.delete('content-length');
+          }
+          targetUrl = next;
+          continue;
+        }
+        const reader = res.body?.getReader();
+        const chunks: Uint8Array[] = [];
+        let bytes = 0;
+        if (reader) {
+          try {
+            for (;;) {
+              const chunk = await reader.read();
+              if (chunk.done) break;
+              bytes += chunk.value.byteLength;
+              if (bytes > params.request.settings.maxResponseBytes) throw new Error('Script subrequest response exceeded the size limit');
+              chunks.push(chunk.value);
+            }
+          } finally { await reader.cancel(); reader.releaseLock(); }
+        }
+        const bodyText = Buffer.concat(chunks).toString('utf8');
+        const hdrs: Array<{ key: string; value: string }> = [];
+        res.headers.forEach((value, key) => hdrs.push({ key, value }));
+        return { code: res.status, status: res.statusText, headers: hdrs, bodyText };
+      }
     };
 
     const preScriptOut = await executeSandboxedScript({

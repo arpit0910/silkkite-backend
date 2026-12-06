@@ -165,18 +165,24 @@ export class ExecutionAndSyncController {
   @RequireRole('TESTER')
   async executeRequest(@Req() req: AuthedRequest, @Body() rawBody: unknown, @Res({ passthrough: true }) response: Response) {
     const payload = ExecuteRequestPayloadSchema.parse(rawBody);
+    const col = this.store.sqlite.getCollection(payload.request.collectionId);
+    if (!col || col.workspaceId !== payload.request.workspaceId) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    const storedRequest = this.store.sqlite.getRequest(payload.request.id);
+    if (storedRequest && storedRequest.workspaceId !== col.workspaceId) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
     const wsByOrg = this.store.getWorkspaceForOrg(payload.request.workspaceId, req.authUser.organisationId);
     const isLinkedCol = !wsByOrg && this.store.sqlite.isUserLinkedToCollection(req.authUser.userId, payload.request.collectionId);
     const ws = wsByOrg ?? (isLinkedCol ? this.store.sqlite.listWorkspaces().find((w) => w.id === payload.request.workspaceId) : null);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
 
+    if (payload.environmentId && (!wsByOrg || !this.store.getEnvironmentForOrg(payload.environmentId, ws.id, req.authUser.organisationId))) {
+      throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+    }
     const runId = newId('run');
     const controller = new AbortController();
     this.activeControllers.set(runId, { controller, organisationId: req.authUser.organisationId });
     const onClose = () => { if (!response.writableEnded) controller.abort(); };
     response.once('close', onClose);
 
-    const col = this.store.sqlite.getCollection(payload.request.collectionId);
     const effectiveCollectionVars =
       payload.collectionVariables.length > 0 ? payload.collectionVariables : (col?.variables ?? []);
 
@@ -191,14 +197,15 @@ export class ExecutionAndSyncController {
           iterationData: payload.iterationData,
         },
         collectionAuth: col?.auth,
-        workspaceAuth: ws.defaultAuth,
+        workspaceAuth: wsByOrg ? ws.defaultAuth : { type: 'none' },
         executionMode: 'backend-runner',
         signal: controller.signal,
         allowUrlHost: validateExecutionTarget,
-        clientCertificates: this.store.sqlite.listClientCertificates(ws.id),
+        clientCertificates: wsByOrg ? this.store.sqlite.listClientCertificates(ws.id) : [],
         onScriptVariables: ({ collectionUpdates, collectionUnsets, environmentUpdates, environmentUnsets }) => {
-          if (col && (Object.keys(collectionUpdates).length > 0 || collectionUnsets.length > 0)) {
-            const nextVars = col.variables.filter((v) => !collectionUnsets.includes(v.key));
+          const currentCol = wsByOrg ? this.store.getCollectionForOrg(col.id, req.authUser.organisationId) : null;
+          if (currentCol && (Object.keys(collectionUpdates).length > 0 || collectionUnsets.length > 0)) {
+            const nextVars = currentCol.variables.filter((v) => !collectionUnsets.includes(v.key));
             for (const [k, v] of Object.entries(collectionUpdates)) {
               const idx = nextVars.findIndex((item) => item.key === k);
               if (idx >= 0) {
@@ -207,7 +214,7 @@ export class ExecutionAndSyncController {
                 nextVars.push({ id: newId('var'), key: k, value: v, isSecret: false, enabled: true });
               }
             }
-            this.store.sqlite.saveCollection({ ...col, variables: nextVars });
+            this.store.sqlite.saveCollection({ ...currentCol, variables: nextVars }, currentCol.version);
           }
 
           if (
@@ -1301,6 +1308,8 @@ export class ExecutionAndSyncController {
       .parse(rawBody);
     const ws = this.store.getWorkspaceForOrg(input.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    const col = this.store.getCollectionForOrg(input.collectionId, req.authUser.organisationId);
+    if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const monitor = {
       id: newId('mon'),
       workspaceId: ws.id,
@@ -1328,6 +1337,8 @@ export class ExecutionAndSyncController {
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
     const monitor = this.store.sqlite.listMonitors(ws.id).find((m) => m.id === id);
     if (!monitor) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+    const col = this.store.getCollectionForOrg(monitor.collectionId, req.authUser.organisationId);
+    if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const requests = this.store.sqlite.listRequests(monitor.collectionId);
     const summary = await runCollection({
       runId: newId('mrun'),
@@ -1843,10 +1854,16 @@ export class ExecutionAndSyncController {
       .parse(rawBody);
     const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-    const col = this.store.sqlite.getCollection(body.request.collectionId);
+    if (body.request.workspaceId !== ws.id) throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Request workspace must match the selected workspace' });
+    const col = this.store.getCollectionForOrg(body.request.collectionId, req.authUser.organisationId);
+    if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    const storedRequest = this.store.sqlite.getRequest(body.request.id);
+    if (storedRequest && storedRequest.workspaceId !== ws.id) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
     const allEnvs = this.store.sqlite.listEnvironments(ws.id);
     const selectedEnvs = allEnvs.filter((e) => body.environmentIds.includes(e.id));
 
+    if (new Set(body.environmentIds).size !== body.environmentIds.length) throw new BadRequestException({ code: 'DUPLICATE_ENVIRONMENTS', message: 'Choose each environment once' });
+    if (selectedEnvs.length !== body.environmentIds.length) throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
     const results = await Promise.all(
       selectedEnvs.map(async (env) => {
         const res = await prepareAndExecuteHttpRequest({
@@ -1872,6 +1889,7 @@ export class ExecutionAndSyncController {
           totalMs: Math.round(res.timings.totalMs),
           byteCount: res.byteCount,
           bodyText: res.bodyText,
+          truncated: res.truncated,
           error: res.error?.message ?? null,
         };
       }),

@@ -40,7 +40,8 @@ export declare class SqliteStorage {
     saveRequest(reqDef: RequestDefinition, expectedVersion?: number): RequestDefinition;
     deleteRequest(id: string): boolean;
     listEnvironments(workspaceId: string): Environment[];
-    saveEnvironment(env: Environment): Environment;
+    getEnvironment(id: string): Environment | null;
+    saveEnvironment(env: Environment, expectedVersion?: number): Environment;
     deleteEnvironment(id: string): boolean;
     listExamples(requestId: string): SavedExample[];
     saveExample(example: SavedExample): SavedExample;
