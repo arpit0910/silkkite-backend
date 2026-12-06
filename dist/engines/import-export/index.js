@@ -9,9 +9,12 @@ function collectVarsFromText(text, found) {
             found.add(name);
     }
 }
-export function extractMissingCollectionVariables(requests, existing, collectionId) {
+export function extractMissingCollectionVariables(requests, existing, collectionId, inheritedAuth = []) {
     const seen = new Set(existing.map((v) => v.key));
     const discovered = new Set();
+    for (const variable of existing)
+        if (variable.enabled)
+            collectVarsFromText(variable.value, discovered);
     for (const req of requests) {
         collectVarsFromText(req.urlTemplate, discovered);
         for (const q of req.queryParams) {
@@ -45,6 +48,11 @@ export function extractMissingCollectionVariables(requests, existing, collection
             collectVarsFromText(req.body.query, discovered);
             collectVarsFromText(req.body.variables, discovered);
         }
+    }
+    for (const auth of inheritedAuth) {
+        for (const value of Object.values(auth))
+            if (typeof value === 'string')
+                collectVarsFromText(value, discovered);
     }
     const added = [];
     for (const name of discovered) {

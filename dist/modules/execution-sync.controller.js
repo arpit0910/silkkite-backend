@@ -10,6 +10,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
 import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
@@ -26,7 +27,7 @@ import { exportNativeCollection, exportOpenApi3Collection, exportPostmanV21Colle
 import { importAsyncApi, importOpenApi3 } from '../engines/import-export/openapi.js';
 import { importBrunoFile, importHarCollection, importInsomniaCollection, } from '../engines/import-export/additional-formats.js';
 import { prepareAndExecuteHttpRequest } from '../engines/request-engine/index.js';
-import { AccessControlInputSchema, runAccessControlChecks } from '../engines/security/access-control.js';
+import { AccessControlInputSchema, resolveAccessIdentities, runAccessControlChecks } from '../engines/security/access-control.js';
 import { inspectSseStream, inspectWebSocket, invokeGrpcUnary, parseProtoSchema } from '../engines/protocol-engine/streams.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 function isBlockedIpAddress(ip) {
@@ -99,6 +100,7 @@ const ImportPayloadSchema = z.object({
     format: z.enum(['postman-v2.1', 'postman-environment', 'postpecker-native', 'curl', 'openapi-3', 'asyncapi', 'har', 'insomnia', 'bruno']),
     content: z.string().min(1).max(10_485_760),
     collectionId: z.string().optional(),
+    setupVariables: ImportSetupSchema.default([]),
 });
 const ExportPayloadSchema = z.object({
     collectionId: z.string().min(1),
@@ -109,7 +111,9 @@ const SyncPushSchema = z.object({
     operations: z.array(SyncOperationSchema).max(200),
 });
 const RunCollectionSchema = z.object({
-    requestIds: z.array(z.string().min(1)).optional(),
+    requestIds: z.array(z.string().min(1)).min(1).optional(),
+    setupRequestId: z.string().min(1).optional(),
+    cleanupRequestId: z.string().min(1).optional(),
     environmentVariables: z.array(VariableEntrySchema).default([]),
     iterationDataFormat: z.enum(['json', 'csv']).optional(),
     iterationDataContent: z.string().max(1_048_576).optional(),
@@ -223,11 +227,26 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         if (!ws)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const allRequests = this.store.sqlite.listRequests(collectionId);
+        const lifecycleRequest = (id) => {
+            if (!id)
+                return undefined;
+            const request = allRequests.find((item) => item.id === id && item.workspaceId === ws.id);
+            if (!request)
+                throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Lifecycle request must belong to this collection' });
+            return request;
+        };
+        const setupRequest = lifecycleRequest(input.setupRequestId);
+        const cleanupRequest = lifecycleRequest(input.cleanupRequestId);
+        if (input.requestIds?.some((id) => !allRequests.some((request) => request.id === id)))
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Selected request not found in collection' });
         const selectedRequests = input.requestIds?.length
             ? input.requestIds
                 .map((id) => allRequests.find((r) => r.id === id))
                 .filter((r) => Boolean(r))
             : allRequests.sort((a, b) => a.sortOrder - b.sortOrder);
+        const testRequests = selectedRequests.filter((request) => request.id !== setupRequest?.id && request.id !== cleanupRequest?.id);
+        if (!testRequests.length)
+            throw new BadRequestException({ code: 'EMPTY_TEST_SELECTION', message: 'Select at least one test request besides setup and cleanup' });
         let iterations = [{}];
         if (input.iterationDataFormat && input.iterationDataContent?.trim()) {
             try {
@@ -251,7 +270,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         try {
             return await runCollection({
                 runId,
-                requests: selectedRequests,
+                requests: testRequests,
+                setupRequest, cleanupRequest,
                 scopes: {
                     environment: input.environmentVariables,
                     collection: col.variables,
@@ -286,13 +306,20 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             : null;
         if (input.environmentId && !environment)
             throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+        let identities;
+        try {
+            identities = resolveAccessIdentities(input.identities, { collection: col.variables, environment: environment?.variables ?? [] });
+        }
+        catch (error) {
+            throw new BadRequestException({ code: 'IDENTITY_VARIABLE_MISSING', message: error instanceof Error ? error.message : 'Configure identity variables' });
+        }
         const controller = new AbortController();
         const onClose = () => { if (!response.writableEnded)
             controller.abort(); };
         response.once('close', onClose);
         try {
             return await runAccessControlChecks({
-                request, identities: input.identities,
+                request, identities,
                 scopes: { collection: col.variables, environment: environment?.variables ?? [] },
                 signal: controller.signal, allowUrlHost: validateExecutionTarget,
             });
@@ -656,7 +683,27 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const ws = this.store.getWorkspaceForOrg(input.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        if (input.collectionId) {
+            const target = this.store.getCollectionForOrg(input.collectionId, req.authUser.organisationId);
+            if (!target || target.workspaceId !== ws.id)
+                throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+            if (input.setupVariables.length)
+                throw new BadRequestException({ code: 'IMPORT_SETUP_TARGET', message: 'Configure variables when importing a new collection or environment' });
+        }
         const preview = this.previewImport(req, rawBody);
+        const inheritedAuth = [...(preview.collection ? [preview.collection.auth] : []), ...preview.folders.map((folder) => folder.auth)];
+        const discoveredVars = extractMissingCollectionVariables(preview.requests, [...(preview.collection?.variables ?? []), ...(preview.environment?.variables ?? [])], 'import-setup', inheritedAuth);
+        const allowedKeys = discoveredVars.map((v) => v.key);
+        let configuredVars;
+        let configuredEnvironment;
+        try {
+            configuredVars = applyImportSetup(extractMissingCollectionVariables(preview.requests, preview.collection?.variables ?? [], 'import-col', inheritedAuth), input.setupVariables, allowedKeys);
+            if (preview.environment)
+                configuredEnvironment = applyImportSetup(extractMissingCollectionVariables(preview.requests, preview.environment.variables, 'import-env', inheritedAuth), input.setupVariables, allowedKeys);
+        }
+        catch (error) {
+            throw new BadRequestException({ code: 'IMPORT_SETUP_INVALID', message: error instanceof Error ? error.message : 'Invalid import setup' });
+        }
         let targetColId = input.collectionId;
         let savedCollectionVars = [];
         if (preview.collection) {
@@ -666,7 +713,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 id: freshColId,
                 workspaceId: ws.id,
                 version: 1,
-                variables: extractMissingCollectionVariables(preview.requests, preview.collection.variables.map((v) => ({ ...v, id: newId('cvar') })), freshColId),
+                variables: configuredVars.map((v) => ({ ...v, id: newId('cvar') })),
             };
             const savedCol = this.store.sqlite.saveCollection(enrichedCollection);
             targetColId = savedCol.id;
@@ -674,7 +721,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         }
         else if (preview.requests.length > 0 && !targetColId) {
             const freshColId = newId('col');
-            const extractedVars = extractMissingCollectionVariables(preview.requests, [], freshColId);
+            const extractedVars = configuredVars.map((v) => ({ ...v, id: newId('cvar') }));
             const col = this.store.sqlite.saveCollection({
                 id: freshColId,
                 workspaceId: ws.id,
@@ -724,20 +771,23 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 requestId: requestIdMap.get(ex.requestId) ?? ex.requestId,
             });
         }
+        let importedEnvironmentId;
         if (preview.environment) {
-            this.store.sqlite.saveEnvironment({
+            const savedEnvironment = this.store.sqlite.saveEnvironment({
                 ...preview.environment,
                 id: newId('env'),
                 workspaceId: ws.id,
-                variables: preview.environment.variables.map((v) => ({ ...v, id: newId('evar') })),
+                variables: configuredEnvironment.map((v) => ({ ...v, id: newId('evar') })),
                 version: 1,
             });
+            importedEnvironmentId = savedEnvironment.id;
         }
         else if (savedCollectionVars.length > 0) {
             const targetEnvName = `${preview.collection?.name ?? 'Imported Collection'} Env`;
             const existingEnvs = this.store.sqlite.listEnvironments(ws.id);
             const matchingEnv = existingEnvs.find((e) => e.name === targetEnvName);
-            if (matchingEnv) {
+            if (matchingEnv && input.setupVariables.length === 0) {
+                importedEnvironmentId = matchingEnv.id;
                 const mergedVars = [...matchingEnv.variables];
                 for (const cv of savedCollectionVars) {
                     if (!mergedVars.some((ev) => ev.key === cv.key)) {
@@ -752,14 +802,18 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             }
             else {
                 const hasActiveEnv = existingEnvs.some((e) => e.isActive);
-                this.store.sqlite.saveEnvironment({
+                let environmentName = targetEnvName;
+                for (let suffix = 2; existingEnvs.some((env) => env.name === environmentName); suffix++)
+                    environmentName = `${targetEnvName} (${suffix})`;
+                const savedEnvironment = this.store.sqlite.saveEnvironment({
                     id: newId('env'),
                     workspaceId: ws.id,
-                    name: targetEnvName,
+                    name: environmentName,
                     isActive: !hasActiveEnv,
                     variables: savedCollectionVars.map((v) => ({ ...v, id: newId('evar') })),
                     version: 1,
                 });
+                importedEnvironmentId = savedEnvironment.id;
             }
         }
         this.store.recordAudit({
@@ -774,7 +828,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 quarantinedScripts: preview.quarantinedScriptCount,
             },
         });
-        return { committed: true, preview };
+        return { committed: true, collectionId: targetColId, environmentId: importedEnvironmentId, preview };
     }
     exportCollection(req, rawBody) {
         const input = ExportPayloadSchema.parse(rawBody);

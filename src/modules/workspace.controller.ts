@@ -1,3 +1,4 @@
+import { getRequestChanges } from '../engines/import-export/change-impact.js';
 import {
   BadRequestException,
   Body,
@@ -657,11 +658,7 @@ export class WorkspaceController {
     const updated = parsed.requests.filter((r) => {
       const prev = existingByKey.get(keyOf(r));
       if (!prev) return false;
-      return (
-        prev.name !== r.name ||
-        JSON.stringify(prev.body) !== JSON.stringify(r.body) ||
-        JSON.stringify(prev.queryParams) !== JSON.stringify(r.queryParams)
-      );
+      return getRequestChanges(prev, r).length > 0;
     });
     const removed = existingReqs.filter((r) => !incomingByKey.has(keyOf(r)));
     const unchangedCount = parsed.requests.length - added.length - updated.length;
@@ -683,6 +680,7 @@ export class WorkspaceController {
           name: r.name,
           body: r.body,
           queryParams: r.queryParams,
+          headers: r.headers,
           documentation: r.documentation,
           version: prev.version + 1,
         });
@@ -697,7 +695,7 @@ export class WorkspaceController {
     return {
       applied: body.apply,
       added: added.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
-      updated: updated.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
+      updated: updated.map((r) => { const previous = existingByKey.get(keyOf(r))!; return { id: previous.id, name: r.name, method: r.method, urlTemplate: r.urlTemplate, changes: getRequestChanges(previous, r), hasPostResponseScript: Boolean(previous.scripts.postResponse.code.trim()), exampleCount: this.store.sqlite.listExamples(previous.id).length }; }),
       removed: removed.map((r) => ({ id: r.id, name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
       unchangedCount,
       warnings: parsed.warnings,

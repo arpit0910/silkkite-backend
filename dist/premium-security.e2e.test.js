@@ -1,5 +1,7 @@
 import 'reflect-metadata';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { runCollection as runFunctionalCollection } from './engines/collection-runner/index.js';
+import { runCli } from './cli-run.js';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
@@ -19,6 +21,7 @@ describe('Premium feature security and data integrity (real HTTP)', () => {
     let dir;
     let hits = 0;
     const paths = [];
+    const authHeaders = [];
     let lastAuth;
     const tokens = {};
     const originalEnv = { ...process.env };
@@ -32,11 +35,15 @@ describe('Premium feature security and data integrity (real HTTP)', () => {
         process.env.AUTH_MODE = 'dev-oidc';
         process.env.REQUIRE_AUTH = 'true';
         process.env.ALLOW_LOCALHOST_EXECUTION = 'true';
-        server = http.createServer((req, res) => { paths.push(req.url ?? ''); if (req.url === '/redirect-private') {
+        server = http.createServer((req, res) => { paths.push(req.url ?? ''); authHeaders.push(req.headers.authorization); if (req.url === '/redirect-private') {
             res.writeHead(302, { location: `${target}/private` });
             res.end();
             return;
-        } hits++; lastAuth = req.headers.authorization; res.setHeader('content-type', 'application/json'); res.end('{"ok":true}'); });
+        } hits++; lastAuth = req.headers.authorization; if (req.url === '/lifecycle-failure') {
+            res.writeHead(500);
+            res.end();
+            return;
+        } res.setHeader('content-type', 'application/json'); res.end('{"ok":true}'); });
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
         target = `http://127.0.0.1:${server.address().port}`;
         const app = await NestFactory.create(AppModule, { logger: false });
@@ -151,6 +158,91 @@ describe('Premium feature security and data integrity (real HTTP)', () => {
         expect(hits).toBe(start + 2);
         expect(JSON.stringify(report)).not.toContain('owner-secret');
         expect(lastAuth).toBeUndefined();
+    });
+    it('configures imported variables atomically and rejects unknown names or foreign targets', async () => {
+        const content = JSON.stringify({ info: { name: 'Guided import', schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json' }, auth: { type: 'bearer', bearer: [{ key: 'token', value: '{{ownerToken}}', type: 'string' }] }, item: [{ name: 'Orders', request: { method: 'GET', url: '{{baseUrl}}/orders' } }] });
+        const body = { workspaceId: 'ws-a', format: 'postman-v2.1', content, setupVariables: [{ key: 'baseUrl', value: target, isSecret: false }, { key: 'ownerToken', value: 'import-secret', isSecret: true }] };
+        const before = store.sqlite.listCollections('ws-a').length;
+        expect((await request('a', '/imports/commit', { ...body, setupVariables: [{ key: 'unreferenced', value: 'bad', isSecret: false }] })).status).toBe(400);
+        expect(store.sqlite.listCollections('ws-a')).toHaveLength(before);
+        expect((await request('b', '/imports/commit', body)).status).toBe(404);
+        expect((await request('viewer', '/imports/commit', body)).status).toBe(403);
+        expect((await request('a', '/imports/commit', { ...body, collectionId: 'col-b', setupVariables: [] })).status).toBe(404);
+        const response = await request('a', '/imports/commit', body);
+        expect(response.status).toBe(201);
+        const result = await response.json();
+        const imported = store.sqlite.getCollection(result.collectionId);
+        expect(imported.variables.find((v) => v.key === 'baseUrl')?.value).toBe(target);
+        expect(imported.variables.find((v) => v.key === 'ownerToken')).toMatchObject({ value: 'import-secret', isSecret: true });
+    });
+    it('resolves access-profile variables on the server and rejects missing or foreign environment values before dispatch', async () => {
+        const body = { requestId: 'req-a', environmentId: 'env-a', authorized: true, identities: [{ name: 'Owner', tokenVariable: 'missing', expected: 'allow' }, { name: 'Guest', expected: 'deny' }] };
+        const before = hits;
+        expect((await request('a', '/collections/col-a/security/access-control', body)).status).toBe(400);
+        expect((await request('a', '/collections/col-a/security/access-control', { ...body, environmentId: 'env-b' })).status).toBe(404);
+        expect(hits).toBe(before);
+        const environment = store.sqlite.getEnvironment('env-a');
+        store.sqlite.saveEnvironment({ ...environment, variables: [...environment.variables, { id: 'profile-token', key: 'ownerToken', value: 'profile-secret', enabled: true, isSecret: true }] });
+        const authStart = authHeaders.length;
+        const response = await request('a', '/collections/col-a/security/access-control', { ...body, identities: [{ name: 'Owner', tokenVariable: 'ownerToken', expected: 'allow' }, { name: 'Guest', expected: 'deny' }] });
+        expect(response.status).toBe(201);
+        expect(authHeaders.slice(authStart)).toEqual(['Bearer profile-secret', undefined]);
+        expect(await response.text()).not.toContain('profile-secret');
+    });
+    it('runs cleanup after failure, carries setup variables within each iteration, and stops traffic on cancellation', async () => {
+        const make = (id, path, script = '') => RequestDefinitionSchema.parse({ id, workspaceId: 'ws-a', collectionId: 'col-a', name: id, urlTemplate: `${target}${path}`, auth: { type: 'none' }, scripts: { postResponse: { code: script, approved: true } } });
+        const setup = make('setup', '/setup', 'pm.environment.set("fixture", "created-id");');
+        const test = make('test', '/test/{{fixture}}', 'pm.test("Regression remains visible", () => { pm.expect(false).to.be.true; });');
+        const cleanup = make('cleanup', '/cleanup/{{fixture}}');
+        const before = paths.length;
+        const result = await runFunctionalCollection({ runId: 'lifecycle', requests: [test], setupRequest: setup, cleanupRequest: cleanup, stopOnError: true });
+        expect(result.status).toBe('failed');
+        expect(paths.slice(before)).toEqual(['/setup', '/test/created-id', '/cleanup/created-id']);
+        expect(result.items.map((item) => item.requestName)).toEqual(['[setup] setup', 'test', '[cleanup] cleanup']);
+        const failedSetup = await runFunctionalCollection({ runId: 'setup-failed', requests: [test], setupRequest: make('setup-fails', '/lifecycle-failure'), cleanupRequest: make('cleanup-fixed', '/cleanup/no-fixture'), stopOnError: true });
+        expect(failedSetup.status).toBe('failed');
+        expect(failedSetup.failedRequests).toBe(1);
+        expect(failedSetup.items.map((item) => item.requestId)).toEqual(['setup-fails', 'cleanup-fixed']);
+        const seed = [{ id: 'fixture', key: 'fixture', value: 'original', enabled: true, isSecret: false }];
+        const two = await runFunctionalCollection({ runId: 'isolated', requests: [make('use', '/use/{{fixture}}')], setupRequest: setup, cleanupRequest: cleanup, iterations: [{}, {}], scopes: { environment: seed } });
+        expect(two.totalIterations).toBe(2);
+        expect(seed[0]?.value).toBe('original');
+        const controller = new AbortController();
+        const cancelledBefore = paths.length;
+        await runFunctionalCollection({ runId: 'cancelled', requests: [test], cleanupRequest: cleanup, signal: controller.signal, allowUrlHost: () => { controller.abort(); } });
+        expect(paths.slice(cancelledBefore)).not.toContain('/cleanup/created-id');
+        const foreign = await request('a', '/collections/col-a/run', { setupRequestId: 'req-b' });
+        expect(foreign.status).toBe(404);
+        expect((await request('a', '/collections/col-a/run', { requestIds: [] })).status).toBe(400);
+    });
+    it('runs exported collections through CLI with collection variables and inherited auth', async () => {
+        const collection = CollectionSchema.parse({ id: 'cli-col', workspaceId: 'ws-a', name: 'CI collection', variables: [{ id: 'host', key: 'host', value: target, enabled: true, isSecret: false }, { id: 'token', key: 'token', value: 'ci-token', enabled: true, isSecret: true }], auth: { type: 'bearer', token: '{{token}}' } });
+        const file = join(dir, 'cli-collection.json');
+        const req = RequestDefinitionSchema.parse({ id: 'cli-req', workspaceId: 'ws-a', collectionId: 'cli-col', name: 'CI request', urlTemplate: '{{host}}/ci', scripts: { postResponse: { approved: true, code: 'pm.test("Status", () => pm.response.to.have.status(200));' } } });
+        writeFileSync(file, JSON.stringify({ collection, requests: [req] }));
+        const output = join(dir, 'cli-results.json');
+        expect(await runCli(['node', 'postpecker', 'run', file, '--out-json', output])).toBe(0);
+        expect(lastAuth).toBe('Bearer ci-token');
+        expect(readFileSync(output, 'utf8')).not.toContain('ci-token');
+    });
+    it('previews OpenAPI request changes with test coverage and preserves authentication and scripts when applying', async () => {
+        const spec = { openapi: '3.0.3', info: { title: 'Impact', version: '1' }, servers: [{ url: target }], paths: { '/impact': { get: { summary: 'Before', responses: { '200': { description: 'OK' } } } } } };
+        const imported = await request('a', '/imports/commit', { workspaceId: 'ws-a', format: 'openapi-3', content: JSON.stringify(spec) });
+        expect(imported.status).toBe(201);
+        const { collectionId } = await imported.json();
+        const saved = store.sqlite.listRequests(collectionId)[0];
+        store.sqlite.saveRequest({ ...saved, auth: { type: 'bearer', token: 'keep-auth', prefix: 'Bearer' }, scripts: { ...saved.scripts, postResponse: { code: 'pm.test("preserved", () => pm.expect(true).to.be.true);', approved: false } } });
+        const unchanged = await request('a', `/collections/${collectionId}/refresh`, { content: JSON.stringify(spec), apply: false });
+        expect((await unchanged.json()).updated).toEqual([]);
+        spec.paths['/impact'].get.summary = 'After';
+        const body = { content: JSON.stringify(spec), apply: false };
+        const preview = await request('a', `/collections/${collectionId}/refresh`, body);
+        const data = await preview.json();
+        expect(data.updated[0]).toMatchObject({ id: saved.id, hasPostResponseScript: true });
+        expect(data.updated[0]?.changes).toContain('name');
+        expect((await request('a', `/collections/${collectionId}/refresh`, { ...body, apply: true })).status).toBe(201);
+        expect(store.sqlite.getRequest(saved.id)?.auth).toMatchObject({ type: 'bearer', token: 'keep-auth' });
+        expect(store.sqlite.getRequest(saved.id)?.scripts.postResponse).toMatchObject({ approved: false });
     });
 });
 //# sourceMappingURL=premium-security.e2e.test.js.map

@@ -15,7 +15,7 @@ export interface ImportPreviewResult {
     unsupportedFeatures: string[];
     quarantinedScriptCount: number;
 }
-export declare function extractMissingCollectionVariables(requests: RequestDefinition[], existing: Collection['variables'], collectionId: string): Collection['variables'];
+export declare function extractMissingCollectionVariables(requests: RequestDefinition[], existing: Collection['variables'], collectionId: string, inheritedAuth?: RequestDefinition['auth'][]): Collection['variables'];
 export declare function tokenizeShellLikeCommand(input: string): string[];
 export declare function parseCurlCommand(curlInput: string, workspaceId: string, collectionId: string): ImportPreviewResult;
 export declare function importPostmanCollection(rawJson: unknown, workspaceId: string): ImportPreviewResult;

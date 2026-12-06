@@ -2019,9 +2019,13 @@ export declare class WorkspaceController {
             urlTemplate: string;
         }[];
         updated: {
+            id: string;
             name: string;
             method: string;
             urlTemplate: string;
+            changes: string[];
+            hasPostResponseScript: boolean;
+            exampleCount: number;
         }[];
         removed: {
             id: string;

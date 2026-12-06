@@ -104,6 +104,8 @@ function splitCsvLine(line: string): string[] {
 export async function runCollection(params: {
   runId: string;
   requests: RequestDefinition[];
+  setupRequest?: RequestDefinition;
+  cleanupRequest?: RequestDefinition;
   scopes?: Omit<ScopedVariableMap, 'iterationData'>;
   workspaceAuth?: AuthConfig;
   collectionAuth?: AuthConfig;
@@ -126,67 +128,63 @@ export async function runCollection(params: {
     // Fresh cookie jar per iteration for run isolation
     const cookieJar = new CookieJar();
 
-    let reqIdx = 0;
-    let steps = 0;
-    const maxSteps = Math.max(params.requests.length * 3, 1);
-
-    while (reqIdx < params.requests.length && steps < maxSteps) {
-      steps += 1;
-      if (params.signal?.aborted) {
-        status = 'cancelled';
-        break outer;
+    const scopes = { ...params.scopes, collection: (params.scopes?.collection ?? []).map((v) => ({ ...v })), environment: (params.scopes?.environment ?? []).map((v) => ({ ...v })) };
+    const applyVariables = (scope: 'collection' | 'environment', updates: Record<string, string>, unsets: string[]) => {
+      scopes[scope] = scopes[scope].filter((variable) => !unsets.includes(variable.key));
+      for (const [key, value] of Object.entries(updates)) {
+        const existing = scopes[scope].find((variable) => variable.key === key);
+        if (existing) { existing.value = value; existing.enabled = true; delete existing.secretRef; }
+        else scopes[scope].push({ id: `run-${key}`, key, value, enabled: true, isSecret: /token|secret|password|api.?key/i.test(key) });
       }
-      const req = params.requests[reqIdx]!;
-      let nextOverride: string | null | undefined;
+    };
+    const execute = async (req: RequestDefinition, phase: 'setup' | 'test' | 'cleanup', step: number, onNextRequest?: (target: string | null) => void) => {
       const result = await prepareAndExecuteHttpRequest({
-        runId: `${params.runId}-i${iterIdx + 1}-r${steps}`,
-        request: req,
-        scopes: {
-          ...params.scopes,
-          iterationData,
-        },
-        workspaceAuth: params.workspaceAuth,
-        collectionAuth: params.collectionAuth,
-        executionMode: 'backend-runner',
-        cookieJar,
-        signal: params.signal,
-        allowUrlHost: params.allowUrlHost,
-        onNextRequest: (target) => {
-          nextOverride = target;
+        runId: `${params.runId}-i${iterIdx + 1}-${phase}-${step}`,
+        request: req, scopes: { ...scopes, iterationData },
+        workspaceAuth: params.workspaceAuth, collectionAuth: params.collectionAuth,
+        executionMode: 'backend-runner', cookieJar, signal: params.signal, allowUrlHost: params.allowUrlHost,
+        onNextRequest,
+        onScriptVariables: (updates) => {
+          applyVariables('collection', updates.collectionUpdates, updates.collectionUnsets);
+          applyVariables('environment', updates.environmentUpdates, updates.environmentUnsets);
         },
       });
-
-      items.push({
-        iteration: iterIdx + 1,
-        requestId: req.id,
-        requestName: req.name,
-        method: req.method,
-        result,
-      });
-
-      if (result.status === 'cancelled') {
-        status = 'cancelled';
-        break outer;
+      if (phase !== 'test' && result.assertions.length === 0) {
+        const passed = result.status === 'completed' && result.statusCode !== null && result.statusCode < 400;
+        result.assertions.push({ id: 'lifecycle-http-status', name: `${phase}: HTTP status below 400`, passed, durationMs: 0, ...(passed ? {} : { error: `${phase} did not return a successful HTTP response` }) });
       }
-      const hasFailedAssertion = result.assertions.some((a) => !a.passed);
-      if (result.status === 'failed' || hasFailedAssertion) {
-        status = 'failed';
-        if (params.stopOnError) {
-          break outer;
+      items.push({ iteration: iterIdx + 1, requestId: req.id, requestName: phase === 'test' ? req.name : `[${phase}] ${req.name}`, method: req.method, result });
+      const failed = result.status === 'failed' || result.assertions.some((assertion) => !assertion.passed);
+      if (result.status === 'cancelled') status = 'cancelled';
+      else if (failed && status !== 'cancelled') status = 'failed';
+      return { result, failed };
+    };
+    try {
+      if (params.signal?.aborted) { status = 'cancelled'; break outer; }
+      if (params.setupRequest) {
+        const setup = await execute(params.setupRequest, 'setup', 1);
+        if (setup.result.status === 'cancelled') break outer;
+        if (setup.failed) { if (params.stopOnError) break outer; continue outer; }
+      }
+      let reqIdx = 0;
+      let steps = 0;
+      const maxSteps = Math.max(params.requests.length * 3, 1);
+      while (reqIdx < params.requests.length && steps < maxSteps) {
+        if (params.signal?.aborted) { status = 'cancelled'; break outer; }
+        let nextOverride: string | null | undefined;
+        const { result, failed } = await execute(params.requests[reqIdx]!, 'test', ++steps, (target) => { nextOverride = target; });
+        if (result.status === 'cancelled') break outer;
+        if (failed && params.stopOnError) break outer;
+        if (nextOverride === null) break;
+        if (typeof nextOverride === 'string') {
+          const next = params.requests.findIndex((request) => request.name === nextOverride || request.id === nextOverride);
+          if (next >= 0) { reqIdx = next; continue; }
         }
+        reqIdx++;
       }
-
-      if (nextOverride === null) {
-        break;
-      }
-      if (typeof nextOverride === 'string') {
-        const targetIdx = params.requests.findIndex((r) => r.name === nextOverride || r.id === nextOverride);
-        if (targetIdx >= 0) {
-          reqIdx = targetIdx;
-          continue;
-        }
-      }
-      reqIdx += 1;
+    } finally {
+      // Cancellation is a request to stop network traffic, including cleanup.
+      if (params.cleanupRequest && !params.signal?.aborted && status !== 'cancelled') await execute(params.cleanupRequest, 'cleanup', 1);
     }
   }
 

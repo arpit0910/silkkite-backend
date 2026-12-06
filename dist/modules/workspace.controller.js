@@ -10,6 +10,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { getRequestChanges } from '../engines/import-export/change-impact.js';
 import { BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
 import YAML from 'yaml';
 import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
@@ -546,9 +547,7 @@ let WorkspaceController = class WorkspaceController {
             const prev = existingByKey.get(keyOf(r));
             if (!prev)
                 return false;
-            return (prev.name !== r.name ||
-                JSON.stringify(prev.body) !== JSON.stringify(r.body) ||
-                JSON.stringify(prev.queryParams) !== JSON.stringify(r.queryParams));
+            return getRequestChanges(prev, r).length > 0;
         });
         const removed = existingReqs.filter((r) => !incomingByKey.has(keyOf(r)));
         const unchangedCount = parsed.requests.length - added.length - updated.length;
@@ -569,6 +568,7 @@ let WorkspaceController = class WorkspaceController {
                     name: r.name,
                     body: r.body,
                     queryParams: r.queryParams,
+                    headers: r.headers,
                     documentation: r.documentation,
                     version: prev.version + 1,
                 });
@@ -582,7 +582,7 @@ let WorkspaceController = class WorkspaceController {
         return {
             applied: body.apply,
             added: added.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
-            updated: updated.map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
+            updated: updated.map((r) => { const previous = existingByKey.get(keyOf(r)); return { id: previous.id, name: r.name, method: r.method, urlTemplate: r.urlTemplate, changes: getRequestChanges(previous, r), hasPostResponseScript: Boolean(previous.scripts.postResponse.code.trim()), exampleCount: this.store.sqlite.listExamples(previous.id).length }; }),
             removed: removed.map((r) => ({ id: r.id, name: r.name, method: r.method, urlTemplate: r.urlTemplate })),
             unchangedCount,
             warnings: parsed.warnings,

@@ -194,6 +194,8 @@ export declare class ExecutionAndSyncController {
     }>;
     commitImport(req: AuthedRequest, rawBody: unknown): {
         committed: boolean;
+        collectionId: string | undefined;
+        environmentId: string | undefined;
         preview: import("../engines/import-export/index.js").ImportPreviewResult;
     };
     exportCollection(req: AuthedRequest, rawBody: unknown): {

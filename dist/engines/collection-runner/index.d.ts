@@ -26,6 +26,8 @@ export declare function parseIterationData(format: 'json' | 'csv', content: stri
 export declare function runCollection(params: {
     runId: string;
     requests: RequestDefinition[];
+    setupRequest?: RequestDefinition;
+    cleanupRequest?: RequestDefinition;
     scopes?: Omit<ScopedVariableMap, 'iterationData'>;
     workspaceAuth?: AuthConfig;
     collectionAuth?: AuthConfig;

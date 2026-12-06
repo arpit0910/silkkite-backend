@@ -42,9 +42,11 @@ export function extractMissingCollectionVariables(
   requests: RequestDefinition[],
   existing: Collection['variables'],
   collectionId: string,
+  inheritedAuth: RequestDefinition['auth'][] = [],
 ): Collection['variables'] {
   const seen = new Set(existing.map((v) => v.key));
   const discovered = new Set<string>();
+  for (const variable of existing) if (variable.enabled) collectVarsFromText(variable.value, discovered);
 
   for (const req of requests) {
     collectVarsFromText(req.urlTemplate, discovered);
@@ -74,6 +76,10 @@ export function extractMissingCollectionVariables(
       collectVarsFromText(req.body.query, discovered);
       collectVarsFromText(req.body.variables, discovered);
     }
+  }
+
+  for (const auth of inheritedAuth) {
+    for (const value of Object.values(auth)) if (typeof value === 'string') collectVarsFromText(value, discovered);
   }
 
   const added: Collection['variables'] = [];

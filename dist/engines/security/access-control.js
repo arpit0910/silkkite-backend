@@ -7,19 +7,33 @@ export const AccessControlInputSchema = z.object({
     identities: z.array(z.object({
         name: z.string().trim().min(1).max(80),
         token: z.string().trim().max(8192).regex(/^[A-Za-z0-9._~+/-]*=*$/, 'Enter a bearer token without its prefix').default(''),
+        tokenVariable: z.string().trim().min(1).max(200).optional(),
         expected: z.enum(['allow', 'deny']),
     })).min(2).max(6).superRefine((identities, ctx) => {
-        if (!identities.some((i) => i.expected === 'allow' && i.token)) {
+        if (!identities.some((i) => i.expected === 'allow' && (i.token || i.tokenVariable))) {
             ctx.addIssue({ code: 'custom', message: 'Add a bearer identity expected to have access.' });
         }
         if (!identities.some((i) => i.expected === 'deny')) {
             ctx.addIssue({ code: 'custom', message: 'Add an identity expected to be denied.' });
         }
+        if (identities.some((i) => i.token && i.tokenVariable))
+            ctx.addIssue({ code: 'custom', message: 'Choose a token or a variable reference, not both.' });
         if (new Set(identities.map((i) => i.name)).size !== identities.length) {
             ctx.addIssue({ code: 'custom', message: 'Identity names must be unique.' });
         }
     }),
 });
+export function resolveAccessIdentities(identities, scopes) {
+    const variables = new Map([...(scopes.collection ?? []), ...(scopes.environment ?? [])].filter((v) => v.enabled).map((v) => [v.key, v.value]));
+    return identities.map((identity) => {
+        if (!identity.tokenVariable)
+            return identity;
+        const token = variables.get(identity.tokenVariable)?.trim();
+        if (!token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token))
+            throw new Error(`Configure a valid bearer token for variable "${identity.tokenVariable}" in the selected environment or collection.`);
+        return { name: identity.name, expected: identity.expected, token };
+    });
+}
 /** Bearer-only GET checks. Do not inherit credentials or return response bodies. */
 export async function runAccessControlChecks(params) {
     const report = { requestId: params.request.id, testedAt: new Date().toISOString(), results: [] };

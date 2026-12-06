@@ -9,23 +9,28 @@ export declare const AccessControlInputSchema: z.ZodObject<{
     identities: z.ZodEffects<z.ZodArray<z.ZodObject<{
         name: z.ZodString;
         token: z.ZodDefault<z.ZodString>;
+        tokenVariable: z.ZodOptional<z.ZodString>;
         expected: z.ZodEnum<["allow", "deny"]>;
     }, "strip", z.ZodTypeAny, {
         expected: "allow" | "deny";
         token: string;
         name: string;
+        tokenVariable?: string | undefined;
     }, {
         expected: "allow" | "deny";
         name: string;
         token?: string | undefined;
+        tokenVariable?: string | undefined;
     }>, "many">, {
         expected: "allow" | "deny";
         token: string;
         name: string;
+        tokenVariable?: string | undefined;
     }[], {
         expected: "allow" | "deny";
         name: string;
         token?: string | undefined;
+        tokenVariable?: string | undefined;
     }[]>;
 }, "strip", z.ZodTypeAny, {
     requestId: string;
@@ -34,6 +39,7 @@ export declare const AccessControlInputSchema: z.ZodObject<{
         expected: "allow" | "deny";
         token: string;
         name: string;
+        tokenVariable?: string | undefined;
     }[];
     environmentId?: string | undefined;
 }, {
@@ -43,9 +49,16 @@ export declare const AccessControlInputSchema: z.ZodObject<{
         expected: "allow" | "deny";
         name: string;
         token?: string | undefined;
+        tokenVariable?: string | undefined;
     }[];
     environmentId?: string | undefined;
 }>;
+export declare function resolveAccessIdentities(identities: z.infer<typeof AccessControlInputSchema>['identities'], scopes: ScopedVariableMap): {
+    expected: "allow" | "deny";
+    token: string;
+    name: string;
+    tokenVariable?: string | undefined;
+}[];
 export interface AccessControlReport {
     requestId: string;
     testedAt: string;
