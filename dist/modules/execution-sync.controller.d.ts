@@ -77,6 +77,7 @@ export declare class ExecutionAndSyncController {
         } | undefined;
     }>;
     runCollectionEndpoint(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<CollectionRunSummary>;
+    testAccessControl(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/security/access-control.js").AccessControlReport>;
     loadTestCollection(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/collection-runner/index.js").LoadTestSummary | {
         runId: string;
         distributed: boolean;

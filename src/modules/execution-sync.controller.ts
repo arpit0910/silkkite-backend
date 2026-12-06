@@ -57,6 +57,7 @@ import {
   importInsomniaCollection,
 } from '../engines/import-export/additional-formats.js';
 import { prepareAndExecuteHttpRequest } from '../engines/request-engine/index.js';
+import { AccessControlInputSchema, runAccessControlChecks } from '../engines/security/access-control.js';
 import { inspectSseStream, inspectWebSocket, invokeGrpcUnary, parseProtoSchema } from '../engines/protocol-engine/streams.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 
@@ -315,6 +316,42 @@ export class ExecutionAndSyncController {
     } finally {
       response.off('close', onClose);
       this.activeControllers.delete(runId);
+    }
+  }
+
+  @Post('collections/:id/security/access-control')
+  @RequireRole('TESTER')
+  async testAccessControl(
+    @Req() req: AuthedRequest,
+    @Param('id') collectionId: string,
+    @Body() rawBody: unknown,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const input = AccessControlInputSchema.parse(rawBody);
+    const col = this.store.getCollectionForOrg(collectionId, req.authUser.organisationId);
+    if (!col) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    const request = this.store.sqlite.getRequest(input.requestId);
+    if (!request || request.collectionId !== col.id || request.workspaceId !== col.workspaceId) {
+      throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Saved request not found in this collection' });
+    }
+    if (request.protocol !== 'http' || request.method.toUpperCase() !== 'GET') {
+      throw new BadRequestException({ code: 'UNSUPPORTED_SECURITY_REQUEST', message: 'Access-control checks currently support HTTP GET requests only.' });
+    }
+    const environment = input.environmentId
+      ? this.store.getEnvironmentForOrg(input.environmentId, col.workspaceId, req.authUser.organisationId)
+      : null;
+    if (input.environmentId && !environment) throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+    const controller = new AbortController();
+    const onClose = () => { if (!response.writableEnded) controller.abort(); };
+    response.once('close', onClose);
+    try {
+      return await runAccessControlChecks({
+        request, identities: input.identities,
+        scopes: { collection: col.variables, environment: environment?.variables ?? [] },
+        signal: controller.signal, allowUrlHost: validateExecutionTarget,
+      });
+    } finally {
+      response.off('close', onClose);
     }
   }
 

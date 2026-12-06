@@ -26,6 +26,7 @@ import { exportNativeCollection, exportOpenApi3Collection, exportPostmanV21Colle
 import { importAsyncApi, importOpenApi3 } from '../engines/import-export/openapi.js';
 import { importBrunoFile, importHarCollection, importInsomniaCollection, } from '../engines/import-export/additional-formats.js';
 import { prepareAndExecuteHttpRequest } from '../engines/request-engine/index.js';
+import { AccessControlInputSchema, runAccessControlChecks } from '../engines/security/access-control.js';
 import { inspectSseStream, inspectWebSocket, invokeGrpcUnary, parseProtoSchema } from '../engines/protocol-engine/streams.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 function isBlockedIpAddress(ip) {
@@ -266,6 +267,38 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         finally {
             response.off('close', onClose);
             this.activeControllers.delete(runId);
+        }
+    }
+    async testAccessControl(req, collectionId, rawBody, response) {
+        const input = AccessControlInputSchema.parse(rawBody);
+        const col = this.store.getCollectionForOrg(collectionId, req.authUser.organisationId);
+        if (!col)
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        const request = this.store.sqlite.getRequest(input.requestId);
+        if (!request || request.collectionId !== col.id || request.workspaceId !== col.workspaceId) {
+            throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Saved request not found in this collection' });
+        }
+        if (request.protocol !== 'http' || request.method.toUpperCase() !== 'GET') {
+            throw new BadRequestException({ code: 'UNSUPPORTED_SECURITY_REQUEST', message: 'Access-control checks currently support HTTP GET requests only.' });
+        }
+        const environment = input.environmentId
+            ? this.store.getEnvironmentForOrg(input.environmentId, col.workspaceId, req.authUser.organisationId)
+            : null;
+        if (input.environmentId && !environment)
+            throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+        const controller = new AbortController();
+        const onClose = () => { if (!response.writableEnded)
+            controller.abort(); };
+        response.once('close', onClose);
+        try {
+            return await runAccessControlChecks({
+                request, identities: input.identities,
+                scopes: { collection: col.variables, environment: environment?.variables ?? [] },
+                signal: controller.signal, allowUrlHost: validateExecutionTarget,
+            });
+        }
+        finally {
+            response.off('close', onClose);
         }
     }
     async loadTestCollection(req, collectionId, rawBody, response) {
@@ -1657,6 +1690,17 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object, Object]),
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "runCollectionEndpoint", null);
+__decorate([
+    Post('collections/:id/security/access-control'),
+    RequireRole('TESTER'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __param(3, Res({ passthrough: true })),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object, Object]),
+    __metadata("design:returntype", Promise)
+], ExecutionAndSyncController.prototype, "testAccessControl", null);
 __decorate([
     Post('collections/:id/load-test'),
     RequireRole('TESTER'),

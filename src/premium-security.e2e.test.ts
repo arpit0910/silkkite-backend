@@ -128,4 +128,32 @@ describe('Premium feature security and data integrity (real HTTP)', () => {
     expect(store.sqlite.getRequest('req-b')?.name).toBe('b');
   });
 
+  it('scopes access-control tests to authorised users, saved requests and owned environments', async () => {
+    const path = '/collections/col-a/security/access-control';
+    const payload = { requestId: 'req-a', authorized: true, identities: [
+      { name: 'Owner', token: 'owner-secret', expected: 'allow' },
+      { name: 'Guest', token: '', expected: 'deny' },
+    ] };
+    const start = hits;
+    expect((await request('', path, payload)).status).toBe(401);
+    expect((await request('viewer', path, payload)).status).toBe(403);
+    expect((await request('b', path, payload)).status).toBe(404);
+    expect((await request('a', path, { ...payload, requestId: 'req-b' })).status).toBe(404);
+    expect((await request('a', path, { ...payload, environmentId: 'env-b' })).status).toBe(404);
+    expect((await request('a', path, { ...payload, authorized: false })).status).toBe(400);
+    const saved = store.sqlite.getRequest('req-a')!;
+    store.sqlite.saveRequest({ ...saved, method: 'POST' }, saved.version);
+    expect((await request('a', path, payload)).status).toBe(400);
+    const updated = store.sqlite.getRequest('req-a')!;
+    store.sqlite.saveRequest({ ...updated, method: 'GET' }, updated.version);
+    expect(hits).toBe(start);
+    const response = await request('a', path, payload);
+    expect(response.status).toBe(201);
+    const report = await response.json() as { results: Array<{ outcome: string; statusCode: number }> };
+    expect(report.results).toMatchObject([{ outcome: 'passed', statusCode: 200 }, { outcome: 'failed', statusCode: 200 }]);
+    expect(hits).toBe(start + 2);
+    expect(JSON.stringify(report)).not.toContain('owner-secret');
+    expect(lastAuth).toBeUndefined();
+  });
+
 });
