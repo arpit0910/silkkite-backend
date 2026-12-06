@@ -359,6 +359,19 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_pat_hash ON personal_access_tokens(token_hash);
     `,
     },
+    {
+        version: 9,
+        name: '009_email_verification',
+        sql: `
+      ALTER TABLE users ADD COLUMN email_verified_at TEXT;
+      CREATE TABLE email_verifications (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+    },
 ];
 export class ConflictError extends Error {
     code = 'VERSION_CONFLICT';
@@ -888,6 +901,37 @@ export class SqliteStorage {
     updateUserPassword(userId, passwordHash) {
         this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
     }
+    isEmailVerified(userId) {
+        const row = this.db.prepare('SELECT email_verified_at FROM users WHERE id = ?').get(userId);
+        return Boolean(row?.email_verified_at);
+    }
+    emailRecentlyRequested(userId, kind, since) {
+        const table = kind === 'reset' ? 'password_resets' : 'email_verifications';
+        return Boolean(this.db.prepare(`SELECT 1 FROM ${table} WHERE user_id = ? AND created_at > ? LIMIT 1`).get(userId, since));
+    }
+    createEmailVerification(userId, tokenHash, expiresAt, createdAt) {
+        this.db.prepare(`INSERT INTO email_verifications (user_id, token_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET token_hash = excluded.token_hash,
+      expires_at = excluded.expires_at, created_at = excluded.created_at`).run(userId, tokenHash, expiresAt, createdAt);
+    }
+    verifyEmail(tokenHash, now) {
+        // Synchronous transaction: consume the token and confirm ownership together.
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const row = this.db.prepare('SELECT v.user_id, u.email FROM email_verifications v JOIN users u ON u.id = v.user_id WHERE v.token_hash = ? AND v.expires_at > ?')
+                .get(tokenHash, now);
+            if (row) {
+                this.db.prepare('UPDATE users SET email_verified_at = ? WHERE id = ?').run(now, row.user_id);
+                this.db.prepare('DELETE FROM email_verifications WHERE user_id = ?').run(row.user_id);
+            }
+            this.db.exec('COMMIT');
+            return row?.email ?? null;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
+    }
     createPasswordReset(reset) {
         this.db
             .prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL')
@@ -911,6 +955,23 @@ export class SqliteStorage {
             email: row.email,
             expiresAt: row.expires_at,
         };
+    }
+    consumePasswordReset(tokenHash, now, passwordHash) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const reset = this.findValidPasswordResetByTokenHash(tokenHash, now);
+            if (reset) {
+                this.updateUserPassword(reset.userId, passwordHash);
+                this.db.prepare('UPDATE password_resets SET used_at = ? WHERE user_id = ? AND used_at IS NULL').run(now, reset.userId);
+                this.clearActiveSession(reset.userId);
+            }
+            this.db.exec('COMMIT');
+            return reset;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
     }
     markPasswordResetUsed(id, usedAt) {
         this.db.prepare('UPDATE password_resets SET used_at = ? WHERE id = ?').run(usedAt, id);

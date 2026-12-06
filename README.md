@@ -27,3 +27,27 @@ Focused verification: `pnpm test src/access-control.test.ts src/premium-security
 - CI starter: collection settings provides a collection export and `run-api-tests.sh`. Place them beside the backend directory, build the backend, create environment.json from CI secrets and run `sh run-api-tests.sh`. Review redacted placeholders and embedded credentials before committing the collection. JSON and JUnit files are written under `reports/`. Unapproved scripts fail CLI execution unless explicitly approved by the operator.
 
 The response inspector's Tests tab creates regression assertions from explicitly selected expected behaviour, rather than copying a failing response as the expected result. Save the request draft after review. Export debug summary emits only diagnostic measurements and counts; request/response contents, identifiers and free-text diagnostics are excluded.
+
+## Account email
+
+The backend sends verification mail after password signup and reset mail from **Forgot password**. Configure these **backend-only** environment variables (examples are included in both env templates):
+
+```dotenv
+SMTP_HOST=mail.arogio.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=info@arogio.com
+SMTP_PASSWORD=your-mailbox-password
+SMTP_FROM=info@arogio.com
+FRONTEND_URL=https://silkkite.arogio.com
+```
+
+Set the real password in the ignored backend `.env` or your deployment's secret environment, then restart the backend. `npm run dev` loads `.env`; production `node dist/main.js` needs environment variables injected by the host/container, or use `node --env-file=.env dist/main.js`. Never set SMTP credentials in frontend `VITE_` variables.
+
+Verification links expire after 24 hours; reset links expire after 15 minutes. Both are single-use and only token hashes are stored. Requesting a fresh link invalidates the previous link; requests for each account and email type are limited to one per minute. The new routes are `POST /api/v1/auth/verify-email` (`{token}`) and `POST /api/v1/auth/resend-verification` (`{email}`). Reset and resend responses do not reveal whether an account exists. SMTP failures are logged without tokens or transport error contents; existing accounts remain usable and failed deliveries can be retried after one minute. Verification records email ownership; it does not gate existing login or workspace access.
+
+Email links use `/home#reset=…` or `/home#verify=…`; the frontend removes the fragment and shows the relevant account form. Verification requires a button press rather than a GET request, so link preview scanners do not consume it. Resetting a password also ends the active browser session. Production never returns reset tokens in API responses, including when the legacy `POSTPECKER_EXPOSE_RESET_TOKEN` flag is set. Without any SMTP host, non-production builds retain the local token-based reset workflow.
+
+Migration 009 adds a nullable verification timestamp and a verification token table; existing users/password hashes and sessions are preserved. Migrations run automatically once. An application rollback can leave these additive fields in place; do not delete verification data to roll back the app. Back up SQLite before a production release. Tests use isolated databases, mocked failure cases, and a local authenticated TLS SMTP fixture (the fixture uses OpenSSL to generate a temporary certificate); no real mailbox is contacted.
+
+Email coverage includes signup/resend verification, password recovery, a welcome confirmation after successful verification, password-reset security confirmation, and team invitations. Notifications are sent only after the associated action succeeds; a notification delivery failure does not undo that action. Invitation creation returns `emailSent` so administrators can distinguish delivery from creation and copy the token if needed. Invite emails open `/home#invite=…`; sign in or register, then explicitly select Join Team. Invitations are bound to the recipient email address, and accepted membership is persisted. The shared template is in `src/auth/email-template.ts`: table layouts, inline styles, a clear call to action, a fallback URL, escaped team details, and a plain-text alternative. No third-party tracking or remote images are required.

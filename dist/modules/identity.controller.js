@@ -15,6 +15,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { RoleSchema } from '../contracts/index.js';
 import { z } from 'zod';
 import { Public, RequireRole } from '../auth/auth.guard.js';
+import { AccountEmail } from '../auth/account-email.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import { newId, signSessionToken } from '../auth/session.js';
 import { buildAuthorizationUrl, exchangeAuthorizationCode, exchangeClientCredentials, generatePkcePair, refreshOAuth2Token, } from '../engines/auth-engine/oauth2.js';
@@ -42,7 +43,7 @@ const ForgotPasswordSchema = z.object({
     email: z.string().email(),
 });
 const ResetPasswordSchema = z.object({
-    token: z.string().min(1),
+    token: z.string().min(1).max(256),
     newPassword: z.string().min(6).max(128),
 });
 const SwitchOrgSchema = z.object({
@@ -92,6 +93,7 @@ const OAuth2RefreshSchema = z.object({
 });
 let IdentityController = class IdentityController {
     store;
+    accountEmail = new AccountEmail();
     pkceStates = new Map();
     constructor(store) {
         this.store = store;
@@ -162,7 +164,7 @@ let IdentityController = class IdentityController {
             user: { userId, email: input.email, displayName, organisationId: orgId, role: effectiveRole },
         };
     }
-    register(req, rawBody) {
+    async register(req, rawBody) {
         const input = RegisterSchema.parse(rawBody);
         const normalizedEmail = input.email.toLowerCase();
         if (this.store.sqlite.findUserByEmail(normalizedEmail)) {
@@ -205,7 +207,9 @@ let IdentityController = class IdentityController {
             role: 'OWNER',
             sid,
         });
+        const verificationEmailSent = await this.sendAccountEmail(userId, normalizedEmail, 'verify');
         return {
+            verificationEmailSent,
             accessToken,
             user: { userId, email: normalizedEmail, displayName, organisationId: orgId, role: 'OWNER' },
         };
@@ -256,49 +260,78 @@ let IdentityController = class IdentityController {
             },
         };
     }
-    forgotPassword(rawBody) {
-        const input = ForgotPasswordSchema.parse(rawBody);
-        const normalizedEmail = input.email.toLowerCase();
-        const user = this.store.sqlite.findUserByEmail(normalizedEmail);
-        const exposeToken = process.env.NODE_ENV !== 'production' || process.env.POSTPECKER_EXPOSE_RESET_TOKEN === 'true';
-        if (!user) {
-            return {
-                ok: true,
-                message: 'If an account exists for that email, a password reset token has been generated.',
-            };
+    async deliverEmail(email, kind, token = '', details = {}) {
+        try {
+            const sent = await this.accountEmail.send(email, kind, token, details);
+            if (!sent)
+                console.warn(`[auth-email] ${kind} email not sent; check SMTP configuration and recipient acceptance.`);
+            return sent;
         }
-        const rawToken = randomBytes(24).toString('base64url');
-        const tokenHash = createHash('sha256').update(rawToken).digest('hex');
-        const now = new Date();
-        const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
-        this.store.sqlite.createPasswordReset({
-            id: newId('pwr'),
-            userId: user.id,
-            email: user.email,
-            tokenHash,
-            expiresAt,
-            createdAt: now.toISOString(),
-        });
-        console.info(`[auth] Password reset requested for ${user.email}`);
-        return {
-            ok: true,
-            message: 'If an account exists for that email, a password reset token has been generated.',
-            ...(exposeToken ? { resetToken: rawToken, expiresAt } : {}),
-        };
+        catch {
+            console.warn(`[auth-email] ${kind} email delivery failed; check SMTP configuration.`);
+            return false;
+        }
     }
-    resetPassword(rawBody) {
+    async sendAccountEmail(userId, email, kind) {
+        if (this.store.sqlite.emailRecentlyRequested(userId, kind, new Date(Date.now() - 60_000).toISOString()))
+            return false;
+        const rawToken = randomBytes(32).toString('base64url');
+        const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+        const now = new Date().toISOString();
+        const expiresAt = new Date(Date.now() + (kind === 'reset' ? 15 * 60_000 : 24 * 60 * 60_000)).toISOString();
+        if (kind === 'reset') {
+            this.store.sqlite.createPasswordReset({ id: newId('pwr'), userId, email, tokenHash, expiresAt, createdAt: now });
+        }
+        else {
+            this.store.sqlite.createEmailVerification(userId, tokenHash, expiresAt, now);
+        }
+        return this.deliverEmail(email, kind, rawToken);
+    }
+    async resendVerification(rawBody) {
+        const { email } = ForgotPasswordSchema.parse(rawBody);
+        const user = this.store.sqlite.findUserByEmail(email);
+        if (user && !this.store.sqlite.isEmailVerified(user.id))
+            await this.sendAccountEmail(user.id, user.email, 'verify');
+        return { ok: true, message: 'If your account needs verification, a verification link will be emailed. Please check your inbox and spam folder.' };
+    }
+    async verifyEmail(rawBody) {
+        const { token } = z.object({ token: z.string().min(1).max(256) }).parse(rawBody);
+        const email = this.store.sqlite.verifyEmail(createHash('sha256').update(token.trim()).digest('hex'), new Date().toISOString());
+        if (!email) {
+            throw new BadRequestException({ code: 'INVALID_VERIFICATION_TOKEN', message: 'This verification link has expired or was already used. Request a new link.' });
+        }
+        await this.deliverEmail(email, 'welcome');
+        return { ok: true, message: 'Email verified. You can now sign in to SilkKite.' };
+    }
+    async forgotPassword(rawBody) {
+        const { email } = ForgotPasswordSchema.parse(rawBody);
+        const user = this.store.sqlite.findUserByEmail(email);
+        const response = { ok: true, message: 'If an account exists for that email, a password reset link will be emailed. Please check your inbox and spam folder.' };
+        if (!user)
+            return response;
+        // Preserve local development without an SMTP server. Never expose tokens in production or with SMTP configured.
+        if (process.env.NODE_ENV !== 'production' && !process.env.SMTP_HOST) {
+            const rawToken = randomBytes(32).toString('base64url');
+            const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+            this.store.sqlite.createPasswordReset({ id: newId('pwr'), userId: user.id, email: user.email,
+                tokenHash: createHash('sha256').update(rawToken).digest('hex'), expiresAt, createdAt: new Date().toISOString() });
+            return { ...response, resetToken: rawToken, expiresAt };
+        }
+        await this.sendAccountEmail(user.id, user.email, 'reset');
+        return response;
+    }
+    async resetPassword(rawBody) {
         const input = ResetPasswordSchema.parse(rawBody);
         const tokenHash = createHash('sha256').update(input.token.trim()).digest('hex');
         const nowIso = new Date().toISOString();
-        const resetRecord = this.store.sqlite.findValidPasswordResetByTokenHash(tokenHash, nowIso);
-        if (!resetRecord) {
+        const reset = this.store.sqlite.consumePasswordReset(tokenHash, nowIso, hashPassword(input.newPassword));
+        if (!reset) {
             throw new BadRequestException({
                 code: 'INVALID_RESET_TOKEN',
                 message: 'Invalid or expired password reset token',
             });
         }
-        this.store.sqlite.updateUserPassword(resetRecord.userId, hashPassword(input.newPassword));
-        this.store.sqlite.markPasswordResetUsed(resetRecord.id, nowIso);
+        await this.deliverEmail(reset.email, 'password-changed');
         return {
             ok: true,
             message: 'Password has been reset. You can now sign in with your new password.',
@@ -448,7 +481,7 @@ let IdentityController = class IdentityController {
         }
         return { items: this.store.sqlite.listInvitations(id) };
     }
-    createInvitation(req, id, rawBody) {
+    async createInvitation(req, id, rawBody) {
         if (id !== req.authUser.organisationId) {
             throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot invite to another team' });
         }
@@ -471,7 +504,8 @@ let IdentityController = class IdentityController {
             resourceId: inv.id,
             metadata: { email: inv.email, role: inv.role },
         });
-        return { ...inv, status: 'pending' };
+        const emailSent = await this.deliverEmail(inv.email, 'invite', inv.token, { teamName: this.store.organisations.get(id)?.name, invitedBy: inv.invitedBy, role: inv.role });
+        return { ...inv, status: 'pending', emailSent };
     }
     revokeInvitation(req, id, inviteId) {
         if (id !== req.authUser.organisationId) {
@@ -550,6 +584,9 @@ let IdentityController = class IdentityController {
         if (inv.status !== 'pending') {
             throw new BadRequestException({ code: 'INVITE_ALREADY_USED', message: 'Invitation has already been accepted' });
         }
+        if (inv.email.toLowerCase() !== req.authUser.email.toLowerCase()) {
+            throw new ForbiddenException({ code: 'INVITE_EMAIL_MISMATCH', message: 'Sign in using the email address this invitation was sent to.' });
+        }
         const org = this.store.organisations.get(inv.organisationId);
         if (!org) {
             throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Team no longer exists' });
@@ -572,6 +609,7 @@ let IdentityController = class IdentityController {
             });
             this.store.members.set(inv.organisationId, list);
         }
+        this.store.sqlite.upsertOrgMember(existing ?? list[list.length - 1]);
         this.store.sqlite.markInvitationAccepted(inv.id);
         const accessToken = signSessionToken({
             userId: req.authUser.userId,
@@ -579,6 +617,7 @@ let IdentityController = class IdentityController {
             displayName: req.authUser.displayName,
             organisationId: inv.organisationId,
             role,
+            ...(req.authUser.sid ? { sid: req.authUser.sid } : {}),
         });
         return {
             organisation: org,
@@ -1038,7 +1077,7 @@ __decorate([
     __param(1, Body()),
     __metadata("design:type", Function),
     __metadata("design:paramtypes", [Object, Object]),
-    __metadata("design:returntype", void 0)
+    __metadata("design:returntype", Promise)
 ], IdentityController.prototype, "register", null);
 __decorate([
     Public(),
@@ -1051,11 +1090,27 @@ __decorate([
 ], IdentityController.prototype, "loginWithPassword", null);
 __decorate([
     Public(),
+    Post('auth/resend-verification'),
+    __param(0, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], IdentityController.prototype, "resendVerification", null);
+__decorate([
+    Public(),
+    Post('auth/verify-email'),
+    __param(0, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", Promise)
+], IdentityController.prototype, "verifyEmail", null);
+__decorate([
+    Public(),
     Post('auth/forgot-password'),
     __param(0, Body()),
     __metadata("design:type", Function),
     __metadata("design:paramtypes", [Object]),
-    __metadata("design:returntype", void 0)
+    __metadata("design:returntype", Promise)
 ], IdentityController.prototype, "forgotPassword", null);
 __decorate([
     Public(),
@@ -1063,7 +1118,7 @@ __decorate([
     __param(0, Body()),
     __metadata("design:type", Function),
     __metadata("design:paramtypes", [Object]),
-    __metadata("design:returntype", void 0)
+    __metadata("design:returntype", Promise)
 ], IdentityController.prototype, "resetPassword", null);
 __decorate([
     Post('auth/switch-org'),
@@ -1142,7 +1197,7 @@ __decorate([
     __param(2, Body()),
     __metadata("design:type", Function),
     __metadata("design:paramtypes", [Object, String, Object]),
-    __metadata("design:returntype", void 0)
+    __metadata("design:returntype", Promise)
 ], IdentityController.prototype, "createInvitation", null);
 __decorate([
     Delete('organisations/:id/invitations/:inviteId'),

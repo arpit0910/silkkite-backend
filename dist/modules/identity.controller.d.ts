@@ -3,6 +3,7 @@ import { type AuthedRequest } from '../auth/auth.guard.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare class IdentityController {
     private readonly store;
+    private readonly accountEmail;
     private readonly pkceStates;
     constructor(store: ControlPlaneStore);
     live(): {
@@ -25,7 +26,8 @@ export declare class IdentityController {
             role: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
         };
     };
-    register(req: AuthedRequest, rawBody: unknown): {
+    register(req: AuthedRequest, rawBody: unknown): Promise<{
+        verificationEmailSent: boolean;
         accessToken: string;
         user: {
             userId: string;
@@ -34,7 +36,7 @@ export declare class IdentityController {
             organisationId: string;
             role: string;
         };
-    };
+    }>;
     loginWithPassword(req: AuthedRequest, rawBody: unknown): {
         accessToken: string;
         user: {
@@ -45,16 +47,29 @@ export declare class IdentityController {
             role: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
         };
     };
-    forgotPassword(rawBody: unknown): {
-        resetToken?: string | undefined;
-        expiresAt?: string | undefined;
+    private deliverEmail;
+    private sendAccountEmail;
+    resendVerification(rawBody: unknown): Promise<{
         ok: boolean;
         message: string;
-    };
-    resetPassword(rawBody: unknown): {
+    }>;
+    verifyEmail(rawBody: unknown): Promise<{
         ok: boolean;
         message: string;
-    };
+    }>;
+    forgotPassword(rawBody: unknown): Promise<{
+        ok: boolean;
+        message: string;
+    } | {
+        resetToken: string;
+        expiresAt: string;
+        ok: boolean;
+        message: string;
+    }>;
+    resetPassword(rawBody: unknown): Promise<{
+        ok: boolean;
+        message: string;
+    }>;
     switchOrganisation(req: AuthedRequest, rawBody: unknown): {
         accessToken: string;
         user: {
@@ -185,8 +200,9 @@ export declare class IdentityController {
             createdAt: string;
         }[];
     };
-    createInvitation(req: AuthedRequest, id: string, rawBody: unknown): {
+    createInvitation(req: AuthedRequest, id: string, rawBody: unknown): Promise<{
         status: string;
+        emailSent: boolean;
         id: string;
         organisationId: string;
         email: string;
@@ -194,7 +210,7 @@ export declare class IdentityController {
         token: string;
         invitedBy: string;
         createdAt: string;
-    };
+    }>;
     revokeInvitation(req: AuthedRequest, id: string, inviteId: string): {
         deleted: boolean;
     };

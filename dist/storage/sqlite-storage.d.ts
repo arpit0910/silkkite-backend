@@ -66,6 +66,10 @@ export declare class SqliteStorage {
         createdAt: string;
     } | null;
     updateUserPassword(userId: string, passwordHash: string): void;
+    isEmailVerified(userId: string): boolean;
+    emailRecentlyRequested(userId: string, kind: 'reset' | 'verify', since: string): boolean;
+    createEmailVerification(userId: string, tokenHash: string, expiresAt: string, createdAt: string): void;
+    verifyEmail(tokenHash: string, now: string): string | null;
     createPasswordReset(reset: {
         id: string;
         userId: string;
@@ -79,6 +83,10 @@ export declare class SqliteStorage {
         userId: string;
         email: string;
         expiresAt: string;
+    } | null;
+    consumePasswordReset(tokenHash: string, now: string, passwordHash: string): {
+        userId: string;
+        email: string;
     } | null;
     markPasswordResetUsed(id: string, usedAt: string): void;
     upsertOrganisation(org: {
