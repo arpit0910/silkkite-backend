@@ -1,4 +1,3 @@
-import { totp } from './auth/mfa.js';
 import 'reflect-metadata';
 import { createHash } from 'node:crypto';
 import { NestFactory } from '@nestjs/core';
@@ -51,11 +50,15 @@ describe('platform administration access and diagnostics', () => {
     expect((await call('/platform-admin/overview', publicSession.accessToken)).status).toBe(403);
     store.sqlite.seedPlatformAdmin({ id: 'admin', email: 'admin@example.com', displayName: 'Admin', passwordHash: hashPassword(password) });
     adminToken = (await data<{ accessToken: string }>(call('/platform-admin/login', undefined, { email: 'admin@example.com', password }))).accessToken;
-    expect((await call('/platform-admin/overview', adminToken)).status).toBe(403);
-    const setup = await data<{ secret: string }>(call('/platform-admin/mfa/setup', adminToken, {}));
-    const confirmation = await data<{ accessToken: string; recoveryCodes: string[] }>(call('/platform-admin/mfa/confirm', adminToken, { code: totp(setup.secret) }));
-    expect(confirmation.recoveryCodes).toHaveLength(8);
-    adminToken = confirmation.accessToken;
+    expect((await call('/platform-admin/overview', adminToken)).status).toBe(200);
+    // Existing enrollment must not lock password-only admins out or require decryption.
+    store.sqlite.setMfaPending('admin', 'previous-encrypted-enrollment');
+    expect(store.sqlite.confirmMfa('admin', 'previous-encrypted-enrollment', [], 0)).toBe(true);
+    adminToken = (await data<{ accessToken: string }>(call('/platform-admin/login', undefined, { email: 'admin@example.com', password }))).accessToken;
+    expect((await call('/platform-admin/overview', adminToken)).status).toBe(200);
+    expect(store.sqlite.getAdminMfa('admin')?.secret).toBe('previous-encrypted-enrollment');
+    expect((await call('/platform-admin/mfa/setup', adminToken, {})).status).toBe(410);
+    expect((await call('/platform-admin/mfa/confirm', adminToken, { code: '123456' })).status).toBe(410);
     customerToken = (await data<{ accessToken: string }>(call('/auth/login', undefined, { email: 'customer@example.com', password }))).accessToken;
   });
   afterAll(async () => { await app?.close(); vi.unstubAllEnvs(); });

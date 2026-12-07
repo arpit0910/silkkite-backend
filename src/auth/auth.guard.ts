@@ -20,8 +20,6 @@ export const PUBLIC_ROUTE_KEY = 'pp_public_route';
 export const REQUIRED_ROLE_KEY = 'pp_required_role';
 
 export const PLATFORM_ADMIN_KEY = 'pp_platform_admin';
-export const MFA_SETUP_KEY = 'pp_mfa_setup';
-export const AllowMfaSetup = () => SetMetadata(MFA_SETUP_KEY, true);
 export const RequirePlatformAdmin = () => SetMetadata(PLATFORM_ADMIN_KEY, true);
 
 export const Public = () => SetMetadata(PUBLIC_ROUTE_KEY, true);
@@ -129,9 +127,7 @@ export class AuthRbacGuard implements CanActivate {
           !isPlatformAdminEmail(dbUser.email) || !this.store.sqlite.isPlatformAdminSeeded(dbUser.id) || !this.store.sqlite.isEmailVerified(dbUser.id)) {
         throw new ForbiddenException({ code: 'PLATFORM_ADMIN_REQUIRED', message: 'This account does not have platform administrator access.' });
       }
-      const setup = this.reflector.getAllAndOverride<boolean>(MFA_SETUP_KEY, [context.getHandler(), context.getClass()]);
-      const mfa = this.store.sqlite.getAdminMfa(dbUser.id);
-      if (!setup && (!mfa?.secret || !session.platformMfa)) throw new ForbiddenException({ code: 'ADMIN_MFA_REQUIRED', message: 'Complete administrator multi-factor authentication before accessing platform data.' });
+
     }
 
     let memberRole = this.store.getMemberRole(user.organisationId, user.userId);

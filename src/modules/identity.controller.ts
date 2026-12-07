@@ -1,4 +1,3 @@
-import { matchTotpStep, openMfa, recoveryDigest } from '../auth/mfa.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import {
   BadRequestException,
@@ -297,16 +296,7 @@ export class IdentityController {
       throw new UnauthorizedException({ code: 'INVALID_ADMIN_CREDENTIALS', message: 'Sign in with a seeded account authorised for platform administration.' });
     }
 
-    let platformMfa = false;
-    if (platformAdmin) {
-      const mfa = this.store.sqlite.getAdminMfa(user.id);
-      if (mfa?.secret) {
-        const step = matchTotpStep(openMfa(mfa.secret, user.id), input.otp || '');
-        platformMfa = step !== null ? this.store.sqlite.consumeMfaStep(user.id, step) : /^[A-Fa-f0-9-]{16,40}$/.test(input.otp || '') && this.store.sqlite.consumeRecoveryCode(user.id, recoveryDigest(input.otp!));
-        if (!platformMfa) throw new UnauthorizedException({ code: 'ADMIN_OTP_REQUIRED', message: 'Enter a fresh authenticator code or an unused recovery code.' });
-      }
-      this.store.sqlite.recordPlatformAudit(newId('audit'), user.id, platformMfa ? 'admin.login.mfa' : 'admin.login.enrollment');
-    }
+    if (platformAdmin) this.store.sqlite.recordPlatformAudit(newId('audit'), user.id, 'admin.login.password');
 
     const userOrgs = this.findUserMemberships(user.id, user.email);
     let target = input.organisationId
@@ -341,7 +331,6 @@ export class IdentityController {
       organisationId: target.organisationId,
       role: target.role,
       sid,
-      ...(platformMfa ? { platformMfa: true } : {}),
     });
 
     return {

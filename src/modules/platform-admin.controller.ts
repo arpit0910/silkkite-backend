@@ -1,12 +1,9 @@
 import { statfs } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
-import { generateMfaSecret, matchTotpStep, openMfa, sealMfa, recoveryDigest } from '../auth/mfa.js';
-import { signSessionToken } from '../auth/session.js';
 import { BackupService } from '../services/backup.service.js';
 import { DiagnosticsService } from '../services/diagnostics.service.js';
 import { Body, Controller, Get, Header, HttpException, Inject, Param, Post, Query, Req } from '@nestjs/common';
 import { z } from 'zod';
-import { Public, RequirePlatformAdmin, AllowMfaSetup, type AuthedRequest } from '../auth/auth.guard.js';
+import { Public, RequirePlatformAdmin, type AuthedRequest } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 
@@ -25,10 +22,9 @@ export class PlatformAdminController {
 
   @RequirePlatformAdmin()
   @Header('Cache-Control', 'no-store')
-  @AllowMfaSetup()
   @Get('platform-admin/me')
   me(@Req() req: AuthedRequest) {
-    return { email: req.authUser.email, displayName: req.authUser.displayName, mfaEnabled: Boolean(this.store.sqlite.getAdminMfa(req.authUser.userId)?.secret), mfaVerified: req.authUser.platformMfa === true };
+    return { email: req.authUser.email, displayName: req.authUser.displayName, mfaEnabled: false, mfaVerified: false };
   }
 
   @RequirePlatformAdmin()
@@ -52,28 +48,16 @@ export class PlatformAdminController {
 
   @RequirePlatformAdmin()
   @Header('Cache-Control', 'no-store')
-  @AllowMfaSetup()
   @Post('platform-admin/mfa/setup')
-  setupMfa(@Req() req: AuthedRequest) {
-    if (this.store.sqlite.getAdminMfa(req.authUser.userId)?.secret) throw new HttpException({ message: 'MFA is already enabled.' }, 409);
-    const secret = generateMfaSecret(); this.store.sqlite.setMfaPending(req.authUser.userId, sealMfa(secret, req.authUser.userId));
-    this.store.sqlite.recordPlatformAudit(newId('audit'), req.authUser.userId, 'admin.mfa.setup');
-    return { secret, uri: `otpauth://totp/SilkKite:${encodeURIComponent(req.authUser.email)}?secret=${secret}&issuer=SilkKite&algorithm=SHA1&digits=6&period=30` };
+  setupMfa() {
+    throw new HttpException({ code: 'ADMIN_MFA_DISABLED', message: 'Authenticator setup is currently disabled. Sign in with your administrator email and password.' }, 410);
   }
 
   @RequirePlatformAdmin()
   @Header('Cache-Control', 'no-store')
-  @AllowMfaSetup()
   @Post('platform-admin/mfa/confirm')
-  confirmMfa(@Req() req: AuthedRequest, @Body() body: unknown) {
-    const { code } = z.object({ code: z.string().regex(/^\d{6}$/) }).parse(body);
-    const pending = this.store.sqlite.getAdminMfa(req.authUser.userId)?.pending;
-    const step = pending ? matchTotpStep(openMfa(pending, req.authUser.userId), code) : null;
-    if (!pending || step === null) throw new HttpException({ message: 'Enter the current code from your authenticator app.' }, 400);
-    const recoveryCodes = Array.from({ length: 8 }, () => randomBytes(10).toString('hex').toUpperCase());
-    if (!this.store.sqlite.confirmMfa(req.authUser.userId, pending, recoveryCodes.map(recoveryDigest), step)) throw new HttpException({ message: 'MFA setup changed. Start again.' }, 409);
-    this.store.sqlite.recordPlatformAudit(newId('audit'), req.authUser.userId, 'admin.mfa.enabled');
-    return { accessToken: signSessionToken({ ...req.authUser, platformMfa: true }), recoveryCodes };
+  confirmMfa() {
+    throw new HttpException({ code: 'ADMIN_MFA_DISABLED', message: 'Authenticator setup is currently disabled. Sign in with your administrator email and password.' }, 410);
   }
 
   @RequirePlatformAdmin()

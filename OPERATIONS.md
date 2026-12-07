@@ -46,9 +46,7 @@ The command verifies integrity and creates a safety copy of the existing databas
 
 ## Platform administration
 
-Provision administrators through `db:seed:admin` as described in README, never public signup. The first admin login only permits authenticator enrollment; no platform data is accessible until confirmed. Save the eight single-use recovery codes when shown. Later logins require a fresh authenticator code or unused recovery code. Replayed time codes are rejected. Sessions issued before MFA confirmation cannot access platform data.
-
-If every recovery method is lost, an operator with server access can set `PLATFORM_ADMIN_SEED_EMAIL` and run `CONFIRM_ADMIN_MFA_RESET=true npm run db:admin:reset-mfa`. This resets enrollment, revokes current sessions and records an audit event. It does not reset the password.
+Provision administrators through `db:seed:admin` as described in README, never public signup. Admin sign-in currently uses email and password only; authenticator enrollment and verification are disabled. Previously stored MFA secrets are preserved but do not gate login or platform data. Setup/confirmation API calls return `ADMIN_MFA_DISABLED` (HTTP 410). Seeded status, email verification, the platform-admin allowlist and active-session checks remain required. Password sign-ins are recorded as `admin.login.password` in the audit log.
 
 Health includes a database write/read readiness check, disk capacity, email delivery failures, monitor state, backup status and process-scoped request/error/latency/memory metrics. Recent request records contain generated request IDs, route templates, status and timings; they omit query strings and payloads. They reset on process restart and are not a distributed tracing exporter. Incidents group sanitized reports by error, route, frames and release, support resolution and reopen on recurrence. Set backend `RELEASE_ID` and frontend build variable `VITE_RELEASE_ID` to identify deployments. Audit history records admin login, MFA changes, incident resolution and manual backups (bounded to 10,000 events); it is operational history, not an immutable external audit archive.
 

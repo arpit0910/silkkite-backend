@@ -50,14 +50,8 @@ export declare class PlatformAdminController {
             requestId: string | null;
         }[];
     };
-    setupMfa(req: AuthedRequest): {
-        secret: string;
-        uri: string;
-    };
-    confirmMfa(req: AuthedRequest, body: unknown): {
-        accessToken: string;
-        recoveryCodes: string[];
-    };
+    setupMfa(): void;
+    confirmMfa(): void;
     health(): Promise<{
         diskFreeBytes: number;
         email: Record<string, import("node:sqlite").SQLOutputValue> | undefined;

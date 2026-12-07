@@ -7,8 +7,6 @@ import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare const PUBLIC_ROUTE_KEY = "pp_public_route";
 export declare const REQUIRED_ROLE_KEY = "pp_required_role";
 export declare const PLATFORM_ADMIN_KEY = "pp_platform_admin";
-export declare const MFA_SETUP_KEY = "pp_mfa_setup";
-export declare const AllowMfaSetup: () => import("@nestjs/common").CustomDecorator<string>;
 export declare const RequirePlatformAdmin: () => import("@nestjs/common").CustomDecorator<string>;
 export declare const Public: () => import("@nestjs/common").CustomDecorator<string>;
 export declare const RequireRole: (role: Role) => import("@nestjs/common").CustomDecorator<string>;

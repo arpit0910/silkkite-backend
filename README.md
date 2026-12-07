@@ -70,4 +70,4 @@ Migration 010 adds only `application_crash_reports` and its time index; existing
 
 New browser render errors, uncaught browser errors/rejections, and backend HTTP 5xx errors are recorded. Diagnostics retain only an error type, route template, code filenames/line locations, source, and server timestamp. Raw error messages, request/response bodies, credentials, and URL queries are excluded. Browser submissions are untrusted diagnostics, limited to 10 reports per minute per source IP and 10 per browser page load; delivery failure never interrupts the app. Up to 1,000 reports are retained for 30 days. Reports before this feature, source-mapped traces, process exits/OOM kills, and infrastructure logs are not collected. Expected API target failures are request history, not app crashes. No external telemetry service is used.
 
-Developer tooling, local-agent pairing, CI setup, monitors, backups/restore and admin MFA are documented in [OPERATIONS.md](./OPERATIONS.md).
+Developer tooling, local-agent pairing, CI setup, monitors, backups/restore and admin authentication are documented in [OPERATIONS.md](./OPERATIONS.md).

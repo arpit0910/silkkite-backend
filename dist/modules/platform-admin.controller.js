@@ -11,14 +11,11 @@ var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
 import { statfs } from 'node:fs/promises';
-import { randomBytes } from 'node:crypto';
-import { generateMfaSecret, matchTotpStep, openMfa, sealMfa, recoveryDigest } from '../auth/mfa.js';
-import { signSessionToken } from '../auth/session.js';
 import { BackupService } from '../services/backup.service.js';
 import { DiagnosticsService } from '../services/diagnostics.service.js';
 import { Body, Controller, Get, Header, HttpException, Inject, Param, Post, Query, Req } from '@nestjs/common';
 import { z } from 'zod';
-import { Public, RequirePlatformAdmin, AllowMfaSetup } from '../auth/auth.guard.js';
+import { Public, RequirePlatformAdmin } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 const PageSchema = z.coerce.number().int().min(0).max(1_000_000).default(0);
@@ -39,7 +36,7 @@ let PlatformAdminController = class PlatformAdminController {
         this.diagnostics = diagnostics;
     }
     me(req) {
-        return { email: req.authUser.email, displayName: req.authUser.displayName, mfaEnabled: Boolean(this.store.sqlite.getAdminMfa(req.authUser.userId)?.secret), mfaVerified: req.authUser.platformMfa === true };
+        return { email: req.authUser.email, displayName: req.authUser.displayName, mfaEnabled: false, mfaVerified: false };
     }
     overview() { return this.store.sqlite.getPlatformOverview(); }
     users(search, offset) {
@@ -48,25 +45,11 @@ let PlatformAdminController = class PlatformAdminController {
     crashes(offset) {
         return this.store.sqlite.listApplicationCrashes(PageSchema.parse(offset));
     }
-    setupMfa(req) {
-        if (this.store.sqlite.getAdminMfa(req.authUser.userId)?.secret)
-            throw new HttpException({ message: 'MFA is already enabled.' }, 409);
-        const secret = generateMfaSecret();
-        this.store.sqlite.setMfaPending(req.authUser.userId, sealMfa(secret, req.authUser.userId));
-        this.store.sqlite.recordPlatformAudit(newId('audit'), req.authUser.userId, 'admin.mfa.setup');
-        return { secret, uri: `otpauth://totp/SilkKite:${encodeURIComponent(req.authUser.email)}?secret=${secret}&issuer=SilkKite&algorithm=SHA1&digits=6&period=30` };
+    setupMfa() {
+        throw new HttpException({ code: 'ADMIN_MFA_DISABLED', message: 'Authenticator setup is currently disabled. Sign in with your administrator email and password.' }, 410);
     }
-    confirmMfa(req, body) {
-        const { code } = z.object({ code: z.string().regex(/^\d{6}$/) }).parse(body);
-        const pending = this.store.sqlite.getAdminMfa(req.authUser.userId)?.pending;
-        const step = pending ? matchTotpStep(openMfa(pending, req.authUser.userId), code) : null;
-        if (!pending || step === null)
-            throw new HttpException({ message: 'Enter the current code from your authenticator app.' }, 400);
-        const recoveryCodes = Array.from({ length: 8 }, () => randomBytes(10).toString('hex').toUpperCase());
-        if (!this.store.sqlite.confirmMfa(req.authUser.userId, pending, recoveryCodes.map(recoveryDigest), step))
-            throw new HttpException({ message: 'MFA setup changed. Start again.' }, 409);
-        this.store.sqlite.recordPlatformAudit(newId('audit'), req.authUser.userId, 'admin.mfa.enabled');
-        return { accessToken: signSessionToken({ ...req.authUser, platformMfa: true }), recoveryCodes };
+    confirmMfa() {
+        throw new HttpException({ code: 'ADMIN_MFA_DISABLED', message: 'Authenticator setup is currently disabled. Sign in with your administrator email and password.' }, 410);
     }
     async health() {
         this.store.sqlite.checkReadiness();
@@ -107,7 +90,6 @@ let PlatformAdminController = class PlatformAdminController {
 __decorate([
     RequirePlatformAdmin(),
     Header('Cache-Control', 'no-store'),
-    AllowMfaSetup(),
     Get('platform-admin/me'),
     __param(0, Req()),
     __metadata("design:type", Function),
@@ -144,22 +126,17 @@ __decorate([
 __decorate([
     RequirePlatformAdmin(),
     Header('Cache-Control', 'no-store'),
-    AllowMfaSetup(),
     Post('platform-admin/mfa/setup'),
-    __param(0, Req()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object]),
+    __metadata("design:paramtypes", []),
     __metadata("design:returntype", void 0)
 ], PlatformAdminController.prototype, "setupMfa", null);
 __decorate([
     RequirePlatformAdmin(),
     Header('Cache-Control', 'no-store'),
-    AllowMfaSetup(),
     Post('platform-admin/mfa/confirm'),
-    __param(0, Req()),
-    __param(1, Body()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:paramtypes", []),
     __metadata("design:returntype", void 0)
 ], PlatformAdminController.prototype, "confirmMfa", null);
 __decorate([
