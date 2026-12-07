@@ -10,12 +10,16 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { matchTotpStep, openMfa, recoveryDigest } from '../auth/mfa.js';
+import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Headers, Inject, NotFoundException, Param, Patch, Post, Put, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { RoleSchema } from '../contracts/index.js';
 import { z } from 'zod';
 import { Public, RequireRole } from '../auth/auth.guard.js';
 import { AccountEmail } from '../auth/account-email.js';
+import { isPlatformAdminEmail } from '../auth/platform-admin.js';
+import { PasswordSchema } from '../auth/password-policy.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import { newId, signSessionToken } from '../auth/session.js';
 import { buildAuthorizationUrl, exchangeAuthorizationCode, exchangeClientCredentials, generatePkcePair, refreshOAuth2Token, } from '../engines/auth-engine/oauth2.js';
@@ -30,11 +34,12 @@ const DevLoginSchema = z.object({
 });
 const RegisterSchema = z.object({
     email: z.string().email(),
-    password: z.string().min(6).max(128),
+    password: PasswordSchema,
     displayName: z.string().min(1).max(120).optional(),
     teamName: z.string().min(1).max(120).optional(),
 });
 const PasswordLoginSchema = z.object({
+    otp: z.string().max(40).optional(),
     email: z.string().email(),
     password: z.string().min(1),
     organisationId: z.string().min(1).optional(),
@@ -44,7 +49,7 @@ const ForgotPasswordSchema = z.object({
 });
 const ResetPasswordSchema = z.object({
     token: z.string().min(1).max(256),
-    newPassword: z.string().min(6).max(128),
+    newPassword: PasswordSchema,
 });
 const SwitchOrgSchema = z.object({
     organisationId: z.string().min(1),
@@ -102,8 +107,8 @@ let IdentityController = class IdentityController {
         return { status: 'ok', service: 'postpecker-backend', timestamp: new Date().toISOString() };
     }
     ready() {
-        const workspaces = this.store.sqlite.listWorkspaces();
-        return { status: 'ready', storage: 'sqlite', workspaceCount: workspaces.length };
+        this.store.sqlite.checkReadiness();
+        return { status: 'ready', storage: 'sqlite' };
     }
     devLogin(req, rawBody) {
         if (process.env.AUTH_MODE === 'oidc' || process.env.NODE_ENV === 'production') {
@@ -167,6 +172,9 @@ let IdentityController = class IdentityController {
     async register(req, rawBody) {
         const input = RegisterSchema.parse(rawBody);
         const normalizedEmail = input.email.toLowerCase();
+        if (isPlatformAdminEmail(normalizedEmail)) {
+            throw new ForbiddenException({ code: 'ADMIN_EMAIL_RESERVED', message: 'This email is reserved for a platform administrator account. Contact the platform operator.' });
+        }
         if (this.store.sqlite.findUserByEmail(normalizedEmail)) {
             throw new ConflictException({ code: 'EMAIL_EXISTS', message: 'An account with this email already exists' });
         }
@@ -215,10 +223,30 @@ let IdentityController = class IdentityController {
         };
     }
     loginWithPassword(req, rawBody) {
+        return this.createPasswordSession(req, rawBody);
+    }
+    platformAdminLogin(req, rawBody) {
+        return this.createPasswordSession(req, rawBody, true);
+    }
+    createPasswordSession(req, rawBody, platformAdmin = false) {
         const input = PasswordLoginSchema.parse(rawBody);
         const user = this.store.sqlite.findUserByEmail(input.email);
         if (!user || !verifyPassword(input.password, user.passwordHash)) {
             throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+        }
+        if (platformAdmin && (!isPlatformAdminEmail(user.email) || !this.store.sqlite.isPlatformAdminSeeded(user.id) || !this.store.sqlite.isEmailVerified(user.id))) {
+            throw new UnauthorizedException({ code: 'INVALID_ADMIN_CREDENTIALS', message: 'Sign in with a seeded account authorised for platform administration.' });
+        }
+        let platformMfa = false;
+        if (platformAdmin) {
+            const mfa = this.store.sqlite.getAdminMfa(user.id);
+            if (mfa?.secret) {
+                const step = matchTotpStep(openMfa(mfa.secret, user.id), input.otp || '');
+                platformMfa = step !== null ? this.store.sqlite.consumeMfaStep(user.id, step) : /^[A-Fa-f0-9-]{16,40}$/.test(input.otp || '') && this.store.sqlite.consumeRecoveryCode(user.id, recoveryDigest(input.otp));
+                if (!platformMfa)
+                    throw new UnauthorizedException({ code: 'ADMIN_OTP_REQUIRED', message: 'Enter a fresh authenticator code or an unused recovery code.' });
+            }
+            this.store.sqlite.recordPlatformAudit(newId('audit'), user.id, platformMfa ? 'admin.login.mfa' : 'admin.login.enrollment');
         }
         const userOrgs = this.findUserMemberships(user.id, user.email);
         let target = input.organisationId
@@ -248,6 +276,7 @@ let IdentityController = class IdentityController {
             organisationId: target.organisationId,
             role: target.role,
             sid,
+            ...(platformMfa ? { platformMfa: true } : {}),
         });
         return {
             accessToken,
@@ -263,11 +292,19 @@ let IdentityController = class IdentityController {
     async deliverEmail(email, kind, token = '', details = {}) {
         try {
             const sent = await this.accountEmail.send(email, kind, token, details);
+            try {
+                this.store.sqlite.recordEmailDelivery(kind, sent);
+            }
+            catch { /* Delivery itself remains authoritative if diagnostics fail. */ }
             if (!sent)
                 console.warn(`[auth-email] ${kind} email not sent; check SMTP configuration and recipient acceptance.`);
             return sent;
         }
         catch {
+            try {
+                this.store.sqlite.recordEmailDelivery(kind, false);
+            }
+            catch { /* Do not interrupt recovery. */ }
             console.warn(`[auth-email] ${kind} email delivery failed; check SMTP configuration.`);
             return false;
         }
@@ -529,6 +566,7 @@ let IdentityController = class IdentityController {
     }
     async exchangeOAuth2Pkce(rawBody) {
         const input = OAuth2PkceExchangeSchema.parse(rawBody);
+        await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
         const pending = this.pkceStates.get(input.state);
         this.pkceStates.delete(input.state);
         if (!pending || pending.expiresAt < Date.now()) {
@@ -553,6 +591,7 @@ let IdentityController = class IdentityController {
     }
     async exchangeOAuth2ClientCreds(rawBody) {
         const input = OAuth2ClientCredsSchema.parse(rawBody);
+        await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
         try {
             return await exchangeClientCredentials(input);
         }
@@ -565,6 +604,7 @@ let IdentityController = class IdentityController {
     }
     async refreshOAuth2(rawBody) {
         const input = OAuth2RefreshSchema.parse(rawBody);
+        await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
         try {
             return await refreshOAuth2Token(input);
         }
@@ -1088,6 +1128,15 @@ __decorate([
     __metadata("design:paramtypes", [Object, Object]),
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "loginWithPassword", null);
+__decorate([
+    Public(),
+    Post('platform-admin/login'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "platformAdminLogin", null);
 __decorate([
     Public(),
     Post('auth/resend-verification'),

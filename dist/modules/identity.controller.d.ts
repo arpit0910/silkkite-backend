@@ -14,7 +14,6 @@ export declare class IdentityController {
     ready(): {
         status: string;
         storage: string;
-        workspaceCount: number;
     };
     devLogin(req: AuthedRequest, rawBody: unknown): {
         accessToken: string;
@@ -47,6 +46,17 @@ export declare class IdentityController {
             role: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
         };
     };
+    platformAdminLogin(req: AuthedRequest, rawBody: unknown): {
+        accessToken: string;
+        user: {
+            userId: string;
+            email: string;
+            displayName: string;
+            organisationId: string;
+            role: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
+        };
+    };
+    private createPasswordSession;
     private deliverEmail;
     private sendAccountEmail;
     resendVerification(rawBody: unknown): Promise<{

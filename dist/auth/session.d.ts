@@ -6,6 +6,7 @@ export interface AuthSessionUser {
     organisationId: string;
     role: Role;
     sid?: string;
+    platformMfa?: boolean;
 }
 export interface OrganisationRecord {
     id: string;

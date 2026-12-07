@@ -1047,6 +1047,7 @@ let WorkspaceController = class WorkspaceController {
         const items = this.store.sqlite.listGitConnections(ws.id).map((c) => ({
             ...c,
             token: undefined,
+            hasToken: Boolean(c.token),
         }));
         return { items };
     }
@@ -1115,6 +1116,17 @@ let WorkspaceController = class WorkspaceController {
             diff: computeSimpleLineDiff(baseContent, localContent),
         };
     }
+    async fetchGitRemote(url, init) {
+        try {
+            return await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+        }
+        catch {
+            throw new BadRequestException({
+                code: 'GIT_REMOTE_UNAVAILABLE',
+                message: 'Could not reach the Git provider. Check the repository URL and try again.',
+            });
+        }
+    }
     async pushGitSync(req, id, rawBody) {
         const conn = this.store.sqlite.getGitConnection(id);
         if (!conn)
@@ -1125,8 +1137,11 @@ let WorkspaceController = class WorkspaceController {
         const body = z.object({ commitMessage: z.string().default('Sync collection from SilkKite') }).parse(rawBody ?? {});
         const content = this.serializeCollectionForGit(conn.collectionId, conn.filePath);
         const coords = parseGitRepoCoordinates(conn.provider, conn.repoUrl);
-        let commitSha = `local-${Date.now().toString(16)}`;
-        let remoteStatus = 'snapshot-saved';
+        if (!conn.token.trim()) {
+            throw new BadRequestException({ code: 'GIT_TOKEN_REQUIRED', message: 'Add a Git provider access token to push this collection.' });
+        }
+        let commitSha;
+        let remoteStatus;
         if (conn.token && conn.provider === 'github') {
             const apiUrl = `${coords.apiBase}/repos/${coords.owner}/${coords.repo}/contents/${encodeURIComponent(conn.filePath).replace(/%2F/g, '/')}`;
             const headers = {
@@ -1136,12 +1151,12 @@ let WorkspaceController = class WorkspaceController {
                 'User-Agent': 'SilkKite-GitSync',
             };
             let existingSha;
-            const getRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
+            const getRes = await this.fetchGitRemote(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
             if (getRes.ok) {
                 const existingJson = (await getRes.json());
                 existingSha = existingJson.sha;
             }
-            const putRes = await fetch(apiUrl, {
+            const putRes = await this.fetchGitRemote(apiUrl, {
                 method: 'PUT',
                 headers,
                 body: JSON.stringify({
@@ -1169,9 +1184,9 @@ let WorkspaceController = class WorkspaceController {
                 'PRIVATE-TOKEN': conn.token,
                 'Content-Type': 'application/json',
             };
-            const checkRes = await fetch(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
+            const checkRes = await this.fetchGitRemote(`${apiUrl}?ref=${encodeURIComponent(conn.branch)}`, { headers });
             const method = checkRes.ok ? 'PUT' : 'POST';
-            const pushRes = await fetch(apiUrl, {
+            const pushRes = await this.fetchGitRemote(apiUrl, {
                 method,
                 headers,
                 body: JSON.stringify({
@@ -1184,6 +1199,29 @@ let WorkspaceController = class WorkspaceController {
                 throw new BadRequestException({ code: 'GIT_PUSH_FAILED', message: `GitLab push failed: HTTP ${pushRes.status}` });
             }
             remoteStatus = 'pushed-to-gitlab';
+        }
+        else if (conn.provider === 'bitbucket') {
+            const apiUrl = `${coords.apiBase}/repositories/${encodeURIComponent(coords.owner)}/${encodeURIComponent(coords.repo)}/src`;
+            const form = new FormData();
+            form.append('branch', conn.branch);
+            form.append('message', body.commitMessage);
+            form.append(`/${conn.filePath.replace(/^\/+/, '')}`, new Blob([content], { type: 'application/octet-stream' }), conn.filePath.split('/').at(-1) ?? 'collection.json');
+            const pushRes = await this.fetchGitRemote(apiUrl, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${conn.token}`, Accept: 'application/json' },
+                body: form,
+            });
+            if (!pushRes.ok) {
+                throw new BadRequestException({ code: 'GIT_PUSH_FAILED', message: `Bitbucket push failed: HTTP ${pushRes.status}` });
+            }
+            if (pushRes.headers.get('content-type')?.includes('application/json')) {
+                const pushed = (await pushRes.json());
+                commitSha = pushed.hash;
+            }
+            remoteStatus = 'pushed-to-bitbucket';
+        }
+        else {
+            throw new BadRequestException({ code: 'GIT_PROVIDER_UNSUPPORTED', message: 'This Git provider is not supported.' });
         }
         const syncedAt = new Date().toISOString();
         this.store.sqlite.upsertGitConnection({
@@ -1202,10 +1240,13 @@ let WorkspaceController = class WorkspaceController {
         if (!ws)
             throw new NotFoundException({ code: 'GIT_CONN_NOT_FOUND', message: 'Git connection not found' });
         const coords = parseGitRepoCoordinates(conn.provider, conn.repoUrl);
-        let remoteText = conn.lastSyncedContent ?? '';
+        if (!conn.token.trim()) {
+            throw new BadRequestException({ code: 'GIT_TOKEN_REQUIRED', message: 'Add a Git provider access token to pull this collection.' });
+        }
+        let remoteText = '';
         if (conn.provider === 'github' && conn.token) {
             const apiUrl = `${coords.apiBase}/repos/${coords.owner}/${coords.repo}/contents/${encodeURIComponent(conn.filePath).replace(/%2F/g, '/')}?ref=${encodeURIComponent(conn.branch)}`;
-            const res = await fetch(apiUrl, {
+            const res = await this.fetchGitRemote(apiUrl, {
                 headers: {
                     Authorization: `Bearer ${conn.token}`,
                     Accept: 'application/vnd.github+json',
@@ -1224,33 +1265,88 @@ let WorkspaceController = class WorkspaceController {
             const projectId = encodeURIComponent(`${coords.owner}/${coords.repo}`);
             const filePathEnc = encodeURIComponent(conn.filePath);
             const apiUrl = `${coords.apiBase}/projects/${projectId}/repository/files/${filePathEnc}/raw?ref=${encodeURIComponent(conn.branch)}`;
-            const res = await fetch(apiUrl, { headers: { 'PRIVATE-TOKEN': conn.token } });
+            const res = await this.fetchGitRemote(apiUrl, { headers: { 'PRIVATE-TOKEN': conn.token } });
             if (!res.ok) {
                 throw new BadRequestException({ code: 'GIT_PULL_FAILED', message: `GitLab pull failed: HTTP ${res.status}` });
+            }
+            remoteText = await res.text();
+        }
+        else if (conn.provider === 'bitbucket') {
+            const filePath = conn.filePath.replace(/^\/+/, '').split('/').map(encodeURIComponent).join('/');
+            const apiUrl = `${coords.apiBase}/repositories/${encodeURIComponent(coords.owner)}/${encodeURIComponent(coords.repo)}/src/${encodeURIComponent(conn.branch)}/${filePath}`;
+            const res = await this.fetchGitRemote(apiUrl, { headers: { Authorization: `Bearer ${conn.token}` } });
+            if (!res.ok) {
+                throw new BadRequestException({ code: 'GIT_PULL_FAILED', message: `Bitbucket pull failed: HTTP ${res.status}` });
             }
             remoteText = await res.text();
         }
         if (!remoteText.trim()) {
             throw new BadRequestException({ code: 'NO_REMOTE_CONTENT', message: 'No remote content available to pull' });
         }
-        const imported = conn.filePath.endsWith('.yaml') || conn.filePath.endsWith('.yml')
-            ? importOpenApi3(remoteText, ws.id)
-            : importPostmanCollection(remoteText, ws.id);
-        const existingCol = this.store.sqlite.getCollection(conn.collectionId);
-        let updatedRequests = 0;
-        for (const r of imported.requests) {
-            this.store.sqlite.saveRequest({
-                ...r,
-                collectionId: existingCol?.id ?? r.collectionId,
-                workspaceId: ws.id,
-            });
-            updatedRequests += 1;
+        let imported;
+        try {
+            imported = conn.filePath.endsWith('.yaml') || conn.filePath.endsWith('.yml')
+                ? importOpenApi3(remoteText, ws.id)
+                : importPostmanCollection(JSON.parse(remoteText), ws.id);
         }
+        catch {
+            throw new BadRequestException({ code: 'GIT_CONTENT_INVALID', message: 'The remote file is not a valid Postman collection or OpenAPI document. Check the file path and format.' });
+        }
+        const existingCol = this.store.getCollectionForOrg(conn.collectionId, req.authUser.organisationId);
+        if (!existingCol || existingCol.workspaceId !== ws.id) {
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        }
+        // Importer IDs derive from remote names and can be shared across organisations.
+        // Match within this collection and allocate local IDs for new remote items.
+        const preserveAuth = (remote, local) => {
+            const next = { ...remote };
+            const previous = local && local.type === remote.type ? local : {};
+            for (const [key, value] of Object.entries(next))
+                if (value === '***REDACTED***') {
+                    if (!previous[key] || previous[key] === '***REDACTED***')
+                        throw new BadRequestException({ code: 'GIT_SECRET_REQUIRED', message: 'A remote credential was redacted and has no matching local value. Configure the credential locally before merging.' });
+                    next[key] = previous[key];
+                }
+            return next;
+        };
+        let updatedRequests = 0;
         const syncedAt = new Date().toISOString();
-        this.store.sqlite.upsertGitConnection({
-            ...conn,
-            lastSyncedAt: syncedAt,
-            lastSyncedContent: remoteText,
+        this.store.sqlite.transaction(() => {
+            if (imported.collection) {
+                const variables = new Map(existingCol.variables.map(variable => [variable.key, variable]));
+                for (const variable of imported.collection.variables) {
+                    const local = variables.get(variable.key);
+                    variables.set(variable.key, { ...variable, id: local?.id ?? newId('var'), isSecret: local?.isSecret || variable.isSecret, value: local?.isSecret && !variable.value ? local.value : variable.value });
+                }
+                this.store.sqlite.saveCollection({ ...existingCol, auth: preserveAuth(imported.collection.auth, existingCol.auth), variables: [...variables.values()] }, existingCol.version);
+            }
+            const existingFolders = this.store.sqlite.listFolders(existingCol.id);
+            const folderIds = new Map();
+            const usedFolders = new Set();
+            for (const folder of imported.folders) {
+                const parentFolderId = folder.parentFolderId ? folderIds.get(folder.parentFolderId) ?? null : null;
+                const existing = existingFolders.find((f) => !usedFolders.has(f.id) && f.parentFolderId === parentFolderId && f.name === folder.name);
+                const localId = existing?.id ?? newId('fol');
+                usedFolders.add(localId);
+                folderIds.set(folder.id, localId);
+                this.store.sqlite.saveFolder({ ...folder, auth: preserveAuth(folder.auth, existing?.auth), id: localId, collectionId: existingCol.id, workspaceId: ws.id, parentFolderId }, existing?.version);
+            }
+            const existingRequests = this.store.sqlite.listRequests(existingCol.id);
+            const usedRequests = new Set();
+            for (const r of imported.requests) {
+                const folderId = r.folderId ? folderIds.get(r.folderId) ?? null : null;
+                const candidates = existingRequests.filter((item) => !usedRequests.has(item.id) && item.folderId === folderId && item.name === r.name);
+                const existing = candidates.find((item) => item.method === r.method && item.urlTemplate === r.urlTemplate) ?? candidates[0];
+                const localId = existing?.id ?? newId('req');
+                usedRequests.add(localId);
+                this.store.sqlite.saveRequest({ ...r, auth: preserveAuth(r.auth, existing?.auth), id: localId, collectionId: existingCol.id, workspaceId: ws.id, folderId }, existing?.version);
+                updatedRequests += 1;
+            }
+            this.store.sqlite.upsertGitConnection({
+                ...conn,
+                lastSyncedAt: syncedAt,
+                lastSyncedContent: remoteText,
+            });
         });
         return { syncedAt, updatedRequests };
     }

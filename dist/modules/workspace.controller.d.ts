@@ -2333,6 +2333,7 @@ export declare class WorkspaceController {
     listGitSyncConnections(req: AuthedRequest, workspaceId?: string): {
         items: {
             token: undefined;
+            hasToken: boolean;
             id: string;
             workspaceId: string;
             collectionId: string;
@@ -2340,7 +2341,6 @@ export declare class WorkspaceController {
             repoUrl: string;
             branch: string;
             filePath: string;
-            hasToken: boolean;
             lastSyncedAt: string | null;
             lastCommitSha: string | null;
             lastSyncedContent: string | null;
@@ -2380,9 +2380,10 @@ export declare class WorkspaceController {
             }>;
         };
     };
+    private fetchGitRemote;
     pushGitSync(req: AuthedRequest, id: string, rawBody: unknown): Promise<{
         syncedAt: string;
-        commitSha: string;
+        commitSha: string | undefined;
         remoteStatus: string;
     }>;
     pullGitSync(req: AuthedRequest, id: string): Promise<{

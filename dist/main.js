@@ -1,3 +1,5 @@
+import { DiagnosticsService } from './services/diagnostics.service.js';
+import { validateProductionSecurityConfig } from './auth/security-config.js';
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
 import dns from 'node:dns';
@@ -6,6 +8,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import express from 'express';
 import { AppModule } from './app.module.js';
 async function bootstrap() {
+    validateProductionSecurityConfig();
     dns.setDefaultResultOrder('ipv4first');
     if (process.env.NODE_ENV !== 'production') {
         if (!process.env.ALLOW_LOCALHOST_EXECUTION) {
@@ -23,7 +26,9 @@ async function bootstrap() {
     app.use(express.urlencoded({ extended: true, limit: '50mb' }));
     app.setGlobalPrefix('api/v1');
     app.use((req, res, next) => {
-        req.requestId = req.headers['x-request-id'] || randomUUID();
+        req.requestId = randomUUID();
+        const started = performance.now();
+        res.once('finish', () => app.get(DiagnosticsService).record(res.statusCode, performance.now() - started, req.requestId, typeof req.route?.path === 'string' ? req.route.path : 'unmatched'));
         res.setHeader('X-Request-Id', req.requestId);
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('X-Frame-Options', 'DENY');
@@ -41,6 +46,7 @@ async function bootstrap() {
         const apiBuckets = new Map();
         const AUTH_PATHS = new Set([
             '/api/v1/auth/login',
+            '/api/v1/platform-admin/login',
             '/api/v1/auth/register',
             '/api/v1/auth/forgot-password',
             '/api/v1/auth/reset-password',

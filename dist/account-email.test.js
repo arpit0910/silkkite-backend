@@ -37,6 +37,16 @@ describe('account email delivery and token lifecycle', () => {
     afterEach(() => { store.onModuleDestroy(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
     const input = { email: 'developer@example.com', password: 'old-password-123' };
     const tokenFrom = (text, kind) => new URL(text.match(/https:\/\/\S+/)[0]).hash.slice(1).split(`${kind}=`)[1];
+    it('rejects weak signup and reset passwords without consuming the reset link', async () => {
+        for (const password of ['short1', 'abcdefgh', '12345678', 'a1' + 'x'.repeat(127)]) {
+            await expect(controller.register(req, { ...input, password })).rejects.toThrow();
+        }
+        await controller.register(req, input);
+        await controller.forgotPassword({ email: input.email });
+        const token = tokenFrom(sent[1].text, 'reset');
+        await expect(controller.resetPassword({ token, newPassword: 'abcdefgh' })).rejects.toThrow();
+        expect((await controller.resetPassword({ token, newPassword: 'valid-password-123' })).ok).toBe(true);
+    });
     it('sends a TLS verification link at signup, stores only its hash, and consumes it once', async () => {
         const result = await controller.register(req, input);
         expect(result.verificationEmailSent).toBe(true);
@@ -72,7 +82,7 @@ describe('account email delivery and token lifecycle', () => {
         expect(sent[2].subject).toBe('Your SilkKite password was changed');
         expect(sent[2].text).not.toContain(token);
         expect(store.sqlite.getActiveSession(registered.user.userId)).toBeNull();
-        await expect(controller.resetPassword({ token, newPassword: 'other-password' })).rejects.toThrow();
+        await expect(controller.resetPassword({ token, newPassword: 'other-password-123' })).rejects.toThrow();
         expect(() => controller.loginWithPassword(req, input)).toThrow();
         expect(controller.loginWithPassword(req, { ...input, password: 'new-password-456' }).accessToken).toBeTruthy();
     });
@@ -84,7 +94,7 @@ describe('account email delivery and token lifecycle', () => {
         await expect(controller.verifyEmail({ token: original })).rejects.toThrow();
         await expect(controller.verifyEmail({ token: 'expired' })).rejects.toThrow();
         store.sqlite.createPasswordReset({ id: 'expired', userId: registered.user.userId, email: input.email, tokenHash: digest('expired'), expiresAt: expired, createdAt: expired });
-        await expect(controller.resetPassword({ token: 'expired', newPassword: 'new-password' })).rejects.toThrow();
+        await expect(controller.resetPassword({ token: 'expired', newPassword: 'new-password-123' })).rejects.toThrow();
         await controller.resendVerification({ email: input.email });
         expect(sent).toHaveLength(2);
         expect((await controller.verifyEmail({ token: tokenFrom(sent[1].text, 'verify') })).ok).toBe(true);
@@ -107,7 +117,7 @@ describe('account email delivery and token lifecycle', () => {
         expect(sent[1].text).toContain(`/home#invite=${invite.token}`);
         expect(sent[1].text).toContain(input.email);
         expect(() => controller.acceptInvitation(ownerReq, { token: invite.token })).toThrow('Sign in using the email address');
-        const teammate = await controller.register(req, { email: 'teammate@example.com', password: 'another-password' });
+        const teammate = await controller.register(req, { email: 'teammate@example.com', password: 'another-password-123' });
         const accepted = controller.acceptInvitation({ ...req, authUser: teammate.user }, { token: invite.token });
         expect(accepted.organisation.id).toBe(owner.user.organisationId);
         expect(store.sqlite.listOrgMembers()).toEqual(expect.arrayContaining([expect.objectContaining({ userId: teammate.user.userId, organisationId: owner.user.organisationId })]));
@@ -123,8 +133,8 @@ describe('account email delivery and token lifecycle', () => {
         const token = tokenFrom(sent[1].text, 'reset');
         vi.spyOn(console, 'warn').mockImplementation(() => { });
         sendMail.mockRejectedValueOnce(new Error('mail unavailable'));
-        expect((await controller.resetPassword({ token, newPassword: 'changed-password' })).ok).toBe(true);
-        expect(controller.loginWithPassword(req, { ...input, password: 'changed-password' }).accessToken).toBeTruthy();
+        expect((await controller.resetPassword({ token, newPassword: 'changed-password-123' })).ok).toBe(true);
+        expect(controller.loginWithPassword(req, { ...input, password: 'changed-password-123' }).accessToken).toBeTruthy();
     });
     it('does not attempt SMTP authentication with an empty password', async () => {
         vi.stubEnv('SMTP_PASSWORD', '');

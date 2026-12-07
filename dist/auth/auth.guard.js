@@ -10,6 +10,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { isPlatformAdminEmail } from './platform-admin.js';
 import { createHash } from 'node:crypto';
 import { ForbiddenException, Inject, Injectable, SetMetadata, UnauthorizedException, } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -18,6 +19,10 @@ import { verifyOidcAccessToken } from './oidc.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export const PUBLIC_ROUTE_KEY = 'pp_public_route';
 export const REQUIRED_ROLE_KEY = 'pp_required_role';
+export const PLATFORM_ADMIN_KEY = 'pp_platform_admin';
+export const MFA_SETUP_KEY = 'pp_mfa_setup';
+export const AllowMfaSetup = () => SetMetadata(MFA_SETUP_KEY, true);
+export const RequirePlatformAdmin = () => SetMetadata(PLATFORM_ADMIN_KEY, true);
 export const Public = () => SetMetadata(PUBLIC_ROUTE_KEY, true);
 export const RequireRole = (role) => SetMetadata(REQUIRED_ROLE_KEY, role);
 let AuthRbacGuard = class AuthRbacGuard {
@@ -105,6 +110,21 @@ let AuthRbacGuard = class AuthRbacGuard {
                 code: 'AUTH_REQUIRED',
                 message: 'Authentication required',
             });
+        }
+        const platformAdmin = this.reflector.getAllAndOverride(PLATFORM_ADMIN_KEY, [context.getHandler(), context.getClass()]);
+        if (platformAdmin) {
+            // Only first-party password sessions qualify; PATs, dev identities and external claims do not.
+            const session = authHeader?.startsWith('Bearer ') ? verifySessionToken(authHeader.slice(7).trim()) : null;
+            const dbUser = session ? this.store.sqlite.findUserById(session.userId) : null;
+            if (!session?.sid || !dbUser || session.userId !== user.userId ||
+                this.store.sqlite.getActiveSession(dbUser.id)?.sessionId !== session.sid ||
+                !isPlatformAdminEmail(dbUser.email) || !this.store.sqlite.isPlatformAdminSeeded(dbUser.id) || !this.store.sqlite.isEmailVerified(dbUser.id)) {
+                throw new ForbiddenException({ code: 'PLATFORM_ADMIN_REQUIRED', message: 'This account does not have platform administrator access.' });
+            }
+            const setup = this.reflector.getAllAndOverride(MFA_SETUP_KEY, [context.getHandler(), context.getClass()]);
+            const mfa = this.store.sqlite.getAdminMfa(dbUser.id);
+            if (!setup && (!mfa?.secret || !session.platformMfa))
+                throw new ForbiddenException({ code: 'ADMIN_MFA_REQUIRED', message: 'Complete administrator multi-factor authentication before accessing platform data.' });
         }
         let memberRole = this.store.getMemberRole(user.organisationId, user.userId);
         if (!memberRole) {

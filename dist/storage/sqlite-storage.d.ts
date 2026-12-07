@@ -9,7 +9,10 @@ export declare class ConflictError extends Error {
 export declare class SqliteStorage {
     private readonly db;
     constructor(dbPath: string);
+    backupTo(path: string): Promise<void>;
+    checkReadiness(): boolean;
     private runMigrations;
+    transaction<T>(operation: () => T): T;
     close(): void;
     listWorkspaces(): Workspace[];
     upsertWorkspace(ws: Workspace): Workspace;
@@ -51,6 +54,74 @@ export declare class SqliteStorage {
     listRunHistory(workspaceId: string, limit?: number): RunResult[];
     enqueueSyncOperation(op: SyncOperation): void;
     private recordTombstone;
+    recordEmailDelivery(kind: string, delivered: boolean): void;
+    emailDeliveryHealth(): Record<string, import("node:sqlite").SQLOutputValue> | undefined;
+    resetAdminMfa(userId: string): void;
+    getAdminMfa(userId: string): {
+        secret: string | null;
+        pending: string | null;
+        recoveryJson: string;
+    } | undefined;
+    setMfaPending(userId: string, secret: string): void;
+    confirmMfa(userId: string, pending: string, codes: string[], step: number): boolean;
+    consumeMfaStep(userId: string, step: number): boolean;
+    consumeRecoveryCode(userId: string, digest: string): boolean;
+    recordPlatformAudit(id: string, actorId: string, action: string, resourceId?: string): void;
+    listPlatformAudit(offset: number): {
+        items: Record<string, import("node:sqlite").SQLOutputValue>[];
+        total: number;
+    };
+    listIncidents(offset: number): {
+        items: Record<string, import("node:sqlite").SQLOutputValue>[];
+        total: number;
+    };
+    resolveIncident(fingerprint: string): boolean;
+    getPlatformOverview(): {
+        users: number;
+        verifiedUsers: number;
+        newUsers7d: number;
+        teams: number;
+        workspaces: number;
+        collections: number;
+        requests: number;
+        runs24h: number;
+        failedRuns24h: number;
+        crashes24h: number;
+    };
+    listPlatformUsers(search: string, offset: number): {
+        items: {
+            id: string;
+            email: string;
+            displayName: string;
+            createdAt: string;
+            verifiedAt: string | null;
+            teamCount: number;
+        }[];
+        total: number;
+    };
+    recordApplicationCrash(report: {
+        id: string;
+        source: 'browser' | 'backend';
+        errorName: string;
+        location: string;
+        frames: string[];
+        requestId?: string;
+        releaseId?: string;
+    }): void;
+    private pruneApplicationCrashes;
+    listApplicationCrashes(offset: number): {
+        total: number;
+        items: {
+            frames: string[];
+            id: string;
+            source: "browser" | "backend";
+            errorName: string;
+            location: string;
+            createdAt: string;
+            releaseId: string;
+            requestId: string | null;
+        }[];
+    };
     createUser(user: {
         id: string;
         email: string;
@@ -65,6 +136,13 @@ export declare class SqliteStorage {
         passwordHash: string;
         createdAt: string;
     } | null;
+    isPlatformAdminSeeded(userId: string): boolean;
+    seedPlatformAdmin(input: {
+        id: string;
+        email: string;
+        displayName: string;
+        passwordHash: string;
+    }): 'created' | 'provisioned' | 'unchanged';
     updateUserPassword(userId: string, passwordHash: string): void;
     isEmailVerified(userId: string): boolean;
     emailRecentlyRequested(userId: string, kind: 'reset' | 'verify', since: string): boolean;
@@ -150,6 +228,18 @@ export declare class SqliteStorage {
     } | null;
     markInvitationAccepted(id: string): void;
     deleteInvitation(organisationId: string, id: string): boolean;
+    configureMonitor(id: string, alertUrl: string | null): void;
+    dueMonitorIds(now: string): string[];
+    claimMonitor(id: string, owner: string, now: string, scheduled: boolean): boolean;
+    monitorExecution(id: string): {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        name: string;
+        intervalMinutes: number;
+        alertWebhookUrl: string | null;
+    } | undefined;
+    finishMonitor(id: string, owner: string, status: string, alertStatus: string | null): void;
     saveMonitor(m: {
         id: string;
         workspaceId: string;
@@ -170,6 +260,9 @@ export declare class SqliteStorage {
         enabled: boolean;
         lastRunAt: string | null;
         lastStatus: string | null;
+        nextRunAt: string | null;
+        running: boolean;
+        lastAlertStatus: string | null;
         createdAt: string;
     }>;
     deleteMonitor(workspaceId: string, id: string): boolean;
@@ -384,6 +477,8 @@ export declare class SqliteStorage {
         capabilities?: Record<string, unknown>;
         createdAt: string;
     };
+    saveDocsDomain(host: string, collectionId: string, token: string): boolean;
+    findDocsDomain(host: string): string | undefined;
     deleteRunnerNode(id: string): boolean;
     listClientCertificates(workspaceId: string): {
         id: string;

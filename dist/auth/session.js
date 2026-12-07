@@ -55,6 +55,7 @@ export function verifySessionToken(token) {
             organisationId: parsed.organisationId,
             role: parsed.role,
             ...(parsed.sid ? { sid: parsed.sid } : {}),
+            ...(parsed.platformMfa === true ? { platformMfa: true } : {}),
         };
     }
     catch {

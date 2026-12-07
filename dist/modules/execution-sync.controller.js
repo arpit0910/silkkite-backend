@@ -10,11 +10,12 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from '../engines/collection-runner/distributed.js';
+import { validateExecutionTarget } from '../engines/request-engine/egress.js';
+import { MonitorService } from '../services/monitor.service.js';
 import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
 import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import { z } from 'zod';
 import { Public, RequireRole } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
@@ -30,71 +31,6 @@ import { prepareAndExecuteHttpRequest } from '../engines/request-engine/index.js
 import { AccessControlInputSchema, resolveAccessIdentities, runAccessControlChecks } from '../engines/security/access-control.js';
 import { inspectSseStream, inspectWebSocket, invokeGrpcUnary, parseProtoSchema } from '../engines/protocol-engine/streams.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
-function isBlockedIpAddress(ip) {
-    const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
-    if (normalized === '::1' || normalized === '::')
-        return true;
-    if (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:'))
-        return true;
-    let v4Candidate = normalized.startsWith('::ffff:') ? normalized.slice(7) : normalized;
-    const hexMapped = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Candidate);
-    if (hexMapped) {
-        const hi = parseInt(hexMapped[1], 16);
-        const lo = parseInt(hexMapped[2], 16);
-        v4Candidate = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
-    const parts = v4Candidate.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n)))
-        return false;
-    const [a, b] = parts;
-    if (a === 10 || a === 127 || a === 0)
-        return true;
-    if (a === 169 && b === 254)
-        return true;
-    if (a === 172 && b >= 16 && b <= 31)
-        return true;
-    if (a === 192 && b === 168)
-        return true;
-    if (a === 100 && b >= 64 && b <= 127)
-        return true;
-    return false;
-}
-async function validateExecutionTarget(url) {
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-        throw {
-            category: 'policy_blocked',
-            code: 'DISALLOWED_PROTOCOL',
-            message: `Protocol "${url.protocol}" is not permitted`,
-        };
-    }
-    const allowLocalhost = process.env.ALLOW_LOCALHOST_EXECUTION === 'true';
-    const allowPrivate = process.env.REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS === 'true';
-    if (allowPrivate)
-        return;
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (allowLocalhost && (host === '127.0.0.1' || host === 'localhost' || host === '::1'))
-        return;
-    if (isIP(host)) {
-        if (isBlockedIpAddress(host)) {
-            throw {
-                category: 'policy_blocked',
-                code: 'SSRF_BLOCKED_IP',
-                message: `Target IP "${host}" is blocked by egress policy`,
-            };
-        }
-        return;
-    }
-    const resolved = await lookup(host, { all: true });
-    for (const record of resolved) {
-        if (isBlockedIpAddress(record.address)) {
-            throw {
-                category: 'policy_blocked',
-                code: 'SSRF_BLOCKED_DNS',
-                message: `Target hostname "${host}" resolved to blocked address`,
-            };
-        }
-    }
-}
 const ImportPayloadSchema = z.object({
     workspaceId: z.string().min(1),
     format: z.enum(['postman-v2.1', 'postman-environment', 'postpecker-native', 'curl', 'openapi-3', 'asyncapi', 'har', 'insomnia', 'bruno']),
@@ -121,13 +57,14 @@ const RunCollectionSchema = z.object({
 });
 let ExecutionAndSyncController = class ExecutionAndSyncController {
     store;
+    monitors;
     activeControllers = new Map();
     webhookEvents = new Map();
     mockLogs = new Map();
     statefulMockStore = new Map();
-    monitorAlertUrls = new Map();
-    constructor(store) {
+    constructor(store, monitors) {
         this.store = store;
+        this.monitors = monitors;
     }
     async executeRequest(req, rawBody, response) {
         const payload = ExecuteRequestPayloadSchema.parse(rawBody);
@@ -340,6 +277,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             maxP95Ms: z.number().positive().optional(),
             minPassRate: z.number().min(0).max(100).optional(),
             distributed: z.boolean().default(false),
+            includeLatencySamples: z.boolean().default(false),
             runnerIds: z.array(z.string()).default([]),
         })
             .parse(rawBody);
@@ -363,114 +301,69 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                     message: 'Single-node load tests are capped at 50 VUs. Enable distributed mode with worker runners to scale up to 500 VUs.',
                 });
             }
-            const allRunners = this.store.sqlite.listRunnerNodes(ws.id).filter((r) => r.status === 'online');
+            const allRunners = this.store.sqlite.listRunnerNodes(ws.id).filter(r => r.status === 'online' && (!/^https?:/.test(r.endpointUrl) || Date.now() - Date.parse(r.lastHeartbeatAt) < 120_000));
             const selectedRunners = input.runnerIds.length > 0
                 ? allRunners.filter((r) => input.runnerIds.includes(r.id))
                 : allRunners;
-            if (input.distributed && selectedRunners.length > 0) {
-                const perRunnerVUs = Math.max(1, Math.ceil(input.virtualUsers / selectedRunners.length));
-                const nodeMetrics = [];
-                let totalRequests = 0;
-                let passedRequests = 0;
-                let failedRequests = 0;
-                let rateLimitedCount = 0;
-                const statusBreakdown = {};
-                let weightedDuration = 0;
-                let maxP95 = 0;
-                let remainingVUs = input.virtualUsers;
-                for (const runner of selectedRunners) {
-                    if (remainingVUs <= 0)
-                        break;
-                    const vus = Math.min(remainingVUs, perRunnerVUs, 50);
-                    remainingVUs -= vus;
-                    let res;
-                    if (runner.endpointUrl.startsWith('http://') || runner.endpointUrl.startsWith('https://')) {
-                        const workerEndpoint = `${runner.endpointUrl.replace(/\/+$/, '')}/api/v1/collections/${encodeURIComponent(collectionId)}/load-test`;
-                        const remoteResp = await fetch(workerEndpoint, {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
-                            },
-                            body: JSON.stringify({
-                                virtualUsers: vus,
-                                iterationsPerVu: input.iterationsPerVu,
-                                profile: input.profile,
-                                thinkTimeMs: input.thinkTimeMs,
-                                maxRequests: input.maxRequests,
-                                environmentVariables: input.environmentVariables,
-                                maxP95Ms: input.maxP95Ms,
-                                minPassRate: input.minPassRate,
-                                distributed: false,
-                            }),
-                            signal: controller.signal,
-                        });
-                        if (!remoteResp.ok) {
-                            throw new BadRequestException({
-                                code: 'REMOTE_RUNNER_FAILED',
-                                message: `Remote worker ${runner.name} (${runner.endpointUrl}) returned HTTP ${remoteResp.status}`,
-                            });
-                        }
-                        res = (await remoteResp.json());
-                    }
-                    else {
-                        res = await runLoadTest({
-                            runId: newId('lrun'),
-                            requests,
-                            scopes: { environment: input.environmentVariables, collection: col.variables },
-                            workspaceAuth: ws.defaultAuth,
-                            collectionAuth: col.auth,
-                            virtualUsers: vus,
-                            iterationsPerVu: input.iterationsPerVu,
-                            profile: input.profile,
-                            thinkTimeMs: input.thinkTimeMs,
-                            maxRequests: input.maxRequests,
-                            maxP95Ms: input.maxP95Ms,
-                            minPassRate: input.minPassRate,
-                            signal: controller.signal,
-                            allowUrlHost: validateExecutionTarget,
-                        });
-                    }
-                    totalRequests += res.totalRequests;
-                    passedRequests += res.passedRequests;
-                    failedRequests += res.failedRequests;
-                    rateLimitedCount += res.rateLimitedCount ?? 0;
-                    for (const [code, count] of Object.entries(res.statusBreakdown ?? {})) {
-                        statusBreakdown[code] = (statusBreakdown[code] ?? 0) + count;
-                    }
-                    weightedDuration += res.latencyMs.avg * res.totalRequests;
-                    maxP95 = Math.max(maxP95, res.latencyMs.p95);
-                    nodeMetrics.push({
-                        runnerId: runner.id,
-                        runnerName: runner.name,
-                        region: runner.region,
-                        virtualUsers: vus,
-                        totalRequests: res.totalRequests,
-                        passedRequests: res.passedRequests,
-                        failedRequests: res.failedRequests,
-                        avgMs: res.latencyMs.avg,
-                        p95Ms: res.latencyMs.p95,
-                    });
+            if (input.distributed) {
+                let allocations;
+                try {
+                    allocations = allocateLoadWorkers(selectedRunners, input.virtualUsers);
                 }
-                const passRate = totalRequests > 0 ? Math.round((passedRequests / totalRequests) * 100) : 100;
-                const avgMs = totalRequests > 0 ? Math.round(weightedDuration / totalRequests) : 0;
-                return {
-                    runId: newId('dlrun'),
-                    distributed: true,
-                    profile: input.profile,
-                    virtualUsers: input.virtualUsers,
-                    totalRequests,
-                    passedRequests,
-                    failedRequests,
-                    rateLimitedCount,
-                    statusBreakdown,
-                    passRate,
-                    avgMs,
-                    p95Ms: maxP95,
-                    slaPassed: (input.maxP95Ms === undefined || maxP95 <= input.maxP95Ms) &&
-                        (input.minPassRate === undefined || passRate >= input.minPassRate),
-                    nodeMetrics,
-                };
+                catch (error) {
+                    throw new BadRequestException({ code: 'INSUFFICIENT_RUNNER_CAPACITY', message: error.message });
+                }
+                const started = performance.now();
+                const budget = input.maxRequests ?? 5000;
+                if (budget < allocations.length)
+                    throw new BadRequestException({ code: 'INVALID_REQUEST_BUDGET', message: 'Max requests must allow at least one request per selected worker.' });
+                let remainingBudget = budget;
+                const jobs = allocations.map((allocation, index) => {
+                    const maxRequests = Math.floor(remainingBudget / (allocations.length - index));
+                    remainingBudget -= maxRequests;
+                    return { ...allocation, maxRequests };
+                });
+                try {
+                    for (const { worker } of jobs)
+                        if (/^https?:\/\//.test(worker.endpointUrl)) {
+                            const endpoint = new URL(worker.endpointUrl);
+                            const allowed = (process.env.REMOTE_RUNNER_ALLOWED_ORIGINS || '').split(',').map(value => value.trim());
+                            if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !allowed.includes(endpoint.origin))
+                                throw new BadRequestException({ code: 'UNTRUSTED_RUNNER_ORIGIN', message: 'An operator must add this worker origin to REMOTE_RUNNER_ALLOWED_ORIGINS before platform credentials can be sent to it.' });
+                            await validateExecutionTarget(endpoint);
+                        }
+                    const results = await Promise.all(jobs.map(async ({ worker, virtualUsers, maxRequests }) => {
+                        let result;
+                        if (/^https?:\/\//.test(worker.endpointUrl)) {
+                            const remote = await fetch(`${worker.endpointUrl.replace(/\/+$/, '')}/api/v1/collections/${encodeURIComponent(collectionId)}/load-test`, {
+                                method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]),
+                                headers: { 'Content-Type': 'application/json', ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}) },
+                                body: JSON.stringify({ virtualUsers, iterationsPerVu: input.iterationsPerVu, profile: input.profile, thinkTimeMs: input.thinkTimeMs, maxRequests, environmentVariables: input.environmentVariables, distributed: false, includeLatencySamples: true }),
+                            });
+                            if (!remote.ok)
+                                throw new BadRequestException({ code: 'REMOTE_RUNNER_FAILED', message: `Worker ${worker.name} returned HTTP ${remote.status}.` });
+                            result = await remote.json();
+                        }
+                        else {
+                            result = await runLoadTest({ runId: newId('lrun'), requests, scopes: { environment: input.environmentVariables, collection: col.variables }, workspaceAuth: ws.defaultAuth, collectionAuth: col.auth, virtualUsers, iterationsPerVu: input.iterationsPerVu, profile: input.profile, thinkTimeMs: input.thinkTimeMs, maxRequests, signal: controller.signal, allowUrlHost: validateExecutionTarget, includeLatencySamples: true });
+                        }
+                        try {
+                            result = validateWorkerResult(result, virtualUsers, maxRequests);
+                        }
+                        catch {
+                            throw new BadRequestException({ code: 'INVALID_WORKER_RESULT', message: 'A worker returned incomplete results or exceeded its allocated capacity. Upgrade the worker and try again.' });
+                        }
+                        return { worker, result };
+                    }));
+                    const aggregate = aggregateLoadResults(results.map(item => item.result), Math.max(1, Math.round(performance.now() - started)), input.maxP95Ms, input.minPassRate);
+                    return { runId: newId('dlrun'), distributed: true, profile: input.profile, virtualUsers: jobs.reduce((sum, job) => sum + job.virtualUsers, 0), ...aggregate, nodeMetrics: results.map(({ worker, result }) => ({ runnerId: worker.id, runnerName: worker.name, region: worker.region, virtualUsers: result.virtualUsers, totalRequests: result.totalRequests, passedRequests: result.passedRequests, failedRequests: result.failedRequests, avgMs: result.latencyMs.avg, p95Ms: result.latencyMs.p95 })) };
+                }
+                catch (error) {
+                    controller.abort();
+                    if (error instanceof BadRequestException)
+                        throw error;
+                    throw new BadRequestException({ code: 'DISTRIBUTED_RUN_FAILED', message: 'A worker could not complete this run. Check worker connectivity, execution policy, timeout and version compatibility before trying again.' });
+                }
             }
             return await runLoadTest({
                 runId: newId('lrun'),
@@ -478,7 +371,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 scopes: { environment: input.environmentVariables, collection: col.variables },
                 workspaceAuth: ws.defaultAuth,
                 collectionAuth: col.auth,
-                virtualUsers: Math.min(input.virtualUsers, 50),
+                virtualUsers: input.virtualUsers,
+                includeLatencySamples: input.includeLatencySamples,
                 iterationsPerVu: input.iterationsPerVu,
                 profile: input.profile,
                 thinkTimeMs: input.thinkTimeMs,
@@ -1240,10 +1134,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             createdAt: new Date().toISOString(),
         };
         this.store.sqlite.saveMonitor(monitor);
-        if (input.alertWebhookUrl) {
-            this.monitorAlertUrls.set(monitor.id, input.alertWebhookUrl);
-        }
-        return { ...monitor, alertWebhookUrl: input.alertWebhookUrl };
+        this.store.sqlite.configureMonitor(monitor.id, input.alertWebhookUrl ?? null);
+        return monitor;
     }
     async triggerMonitor(req, id, workspaceId) {
         const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
@@ -1252,46 +1144,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const monitor = this.store.sqlite.listMonitors(ws.id).find((m) => m.id === id);
         if (!monitor)
             throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
-        const col = this.store.getCollectionForOrg(monitor.collectionId, req.authUser.organisationId);
-        if (!col || col.workspaceId !== ws.id)
-            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-        const requests = this.store.sqlite.listRequests(monitor.collectionId);
-        const summary = await runCollection({
-            runId: newId('mrun'),
-            requests,
-            workspaceAuth: ws.defaultAuth,
-            allowUrlHost: validateExecutionTarget,
-        });
-        this.store.sqlite.saveMonitor({
-            ...monitor,
-            lastRunAt: summary.finishedAt,
-            lastStatus: summary.status,
-        });
-        let alertDispatched = false;
-        const alertUrl = this.monitorAlertUrls.get(monitor.id);
-        if (alertUrl && (summary.status !== 'completed' || summary.failedRequests > 0 || summary.failedAssertions > 0)) {
-            try {
-                await validateExecutionTarget(new URL(alertUrl));
-                await fetch(alertUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        text: `Postpecker Monitor "${monitor.name}" failed: ${summary.failedRequests} failed requests, ${summary.failedAssertions} failed assertions.`,
-                        monitorId: monitor.id,
-                        monitorName: monitor.name,
-                        status: summary.status,
-                        failedRequests: summary.failedRequests,
-                        failedAssertions: summary.failedAssertions,
-                        timestamp: new Date().toISOString(),
-                    }),
-                });
-                alertDispatched = true;
-            }
-            catch {
-                alertDispatched = false;
-            }
-        }
-        return { monitorId: monitor.id, summary, alertDispatched };
+        return this.monitors.execute(monitor.id, false);
     }
     deleteMonitor(req, id, workspaceId) {
         const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
@@ -1360,6 +1213,12 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         })
             .parse(rawBody ?? {});
         const token = body.token?.trim() || `pp_share_${randomBytes(12).toString('hex')}`;
+        const existingShare = this.store.sqlite.findShareLink(token);
+        if (existingShare && (existingShare.collectionId !== col.id || existingShare.workspaceId !== col.workspaceId))
+            throw new BadRequestException({ code: 'SHARE_TOKEN_IN_USE', message: 'This share token belongs to another collection.' });
+        const linkedIds = [...(body.hubCollectionIds ?? []), ...(body.versions ?? []).map(item => item.collectionId)];
+        if (linkedIds.some(id => this.store.sqlite.getCollection(id)?.workspaceId !== col.workspaceId))
+            throw new BadRequestException({ code: 'INVALID_HUB_COLLECTION', message: 'Every docs version and hub collection must belong to this workspace.' });
         const config = {
             branding: body.branding ?? {},
             versions: body.versions && body.versions.length > 0
@@ -1389,12 +1248,12 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const activeVersionEntry = (version ? versions.find((v) => v.version === version) : undefined) ?? versions[0];
         const targetColId = activeVersionEntry?.collectionId ?? link.collectionId;
         const col = this.store.sqlite.getCollection(targetColId);
-        if (!col)
+        if (!col || col.workspaceId !== link.workspaceId)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const requests = this.store.sqlite.listRequests(col.id);
         const hubCollections = (cfg.hubCollectionIds ?? [col.id])
             .map((cid) => this.store.sqlite.getCollection(cid))
-            .filter((c) => Boolean(c))
+            .filter((c) => Boolean(c && c.workspaceId === link.workspaceId))
             .map((c) => ({
             id: c.id,
             name: c.name,
@@ -1417,7 +1276,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-        return { items: this.store.sqlite.listRunnerNodes(ws.id) };
+        return { items: this.store.sqlite.listRunnerNodes(ws.id).map(node => ({ ...node, status: /^https?:/.test(node.endpointUrl) && Date.now() - Date.parse(node.lastHeartbeatAt) >= 120_000 ? 'offline' : node.status })) };
     }
     registerRunner(req, rawBody) {
         const body = z
@@ -1432,6 +1291,17 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        if (body.endpointUrl !== 'local://worker') {
+            let endpoint;
+            try {
+                endpoint = new URL(body.endpointUrl);
+            }
+            catch {
+                throw new BadRequestException({ code: 'INVALID_RUNNER_URL', message: 'Use local://worker or an absolute HTTP(S) worker URL.' });
+            }
+            if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash)
+                throw new BadRequestException({ code: 'INVALID_RUNNER_URL', message: 'Use an HTTP(S) worker URL without credentials, query or fragment.' });
+        }
         const now = new Date().toISOString();
         return this.store.sqlite.upsertRunnerNode({
             id: newId('runner'),
@@ -1440,7 +1310,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             region: body.region,
             endpointUrl: body.endpointUrl,
             status: 'online',
-            maxVUs: body.maxVUs,
+            maxVUs: Math.min(50, body.maxVUs),
             lastHeartbeatAt: now,
             capabilities: { loadTest: true, monitor: true },
             createdAt: now,
@@ -1448,7 +1318,10 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
     }
     heartbeatRunner(req, id, workspaceId) {
         const wsId = workspaceId ?? 'ws-default';
-        const nodes = this.store.sqlite.listRunnerNodes(wsId);
+        const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const nodes = this.store.sqlite.listRunnerNodes(ws.id);
         const node = nodes.find((n) => n.id === id);
         if (!node)
             throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Runner node not found' });
@@ -1463,6 +1336,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        if (!this.store.sqlite.listRunnerNodes(ws.id).some(node => node.id === id))
+            throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Runner node not found' });
         return { deleted: this.store.sqlite.deleteRunnerNode(id) };
     }
     // --- P8-08: Local Agent Tunnel Registry ---
@@ -1487,19 +1362,12 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-        const tunnel = {
-            id: newId('tun'),
-            workspaceId: ws.id,
-            name: body.name,
-            localTarget: body.localTarget,
-            token: `sk_tun_${randomBytes(12).toString('hex')}`,
-            status: 'connected',
-            lastHeartbeatAt: new Date().toISOString(),
-        };
-        this.activeTunnels.set(tunnel.id, tunnel);
-        return tunnel;
+        throw new BadRequestException({ code: 'LOCAL_AGENT_PAIRING_REQUIRED', message: 'Run npm run agent on your computer, then pair it in Workspace Settings or Connection preflight. Tunnel registration does not establish a connection.' });
     }
-    deleteTunnel(id) {
+    deleteTunnel(req, id) {
+        const tunnel = this.activeTunnels.get(id);
+        if (!tunnel || !this.store.getWorkspaceForOrg(tunnel.workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'TUNNEL_NOT_FOUND', message: 'Tunnel not found' });
         return { deleted: this.activeTunnels.delete(id) };
     }
     // --- P9-01: HTTP Traffic Capture Proxy ---
@@ -1523,7 +1391,10 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
         return this.proxyCapture.startSession(ws.id, body.port);
     }
-    async stopCaptureSession(id) {
+    async stopCaptureSession(req, id) {
+        const session = this.proxyCapture.getSession(id);
+        if (!session || !this.store.getWorkspaceForOrg(session.workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'CAPTURE_NOT_FOUND', message: 'Capture session not found' });
         const stopped = await this.proxyCapture.stopSession(id);
         if (!stopped)
             throw new NotFoundException({ code: 'CAPTURE_NOT_FOUND', message: 'Capture session not found' });
@@ -1591,18 +1462,23 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         return { collection: col, importedCount: createdRequests.length };
     }
     // --- P9-03: Standalone Static Docs HTML Bundle Export & Custom Domain Mapping ---
-    customDomainTokens = new Map();
     registerDocsDomain(req, collectionId, rawBody) {
         const col = this.store.getCollectionForOrg(collectionId, req.authUser.organisationId);
         if (!col)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const body = z.object({ customDomain: z.string().min(1), token: z.string().min(1) }).parse(rawBody);
         const host = body.customDomain.trim().toLowerCase();
-        this.customDomainTokens.set(host, body.token.trim());
+        if (host.length > 253 || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
+            throw new BadRequestException({ code: 'INVALID_DOCS_DOMAIN', message: 'Enter a hostname such as docs.example.com without a scheme, port or path.' });
+        const link = this.store.sqlite.findShareLink(body.token.trim());
+        if (!link || link.collectionId !== col.id || link.workspaceId !== col.workspaceId)
+            throw new BadRequestException({ code: 'INVALID_SHARE_TOKEN', message: 'Publish this collection before mapping its domain.' });
+        if (!this.store.sqlite.saveDocsDomain(host, col.id, body.token.trim()))
+            throw new BadRequestException({ code: 'DOMAIN_IN_USE', message: 'This domain is already mapped to another collection.' });
         return { customDomain: host, token: body.token.trim() };
     }
     resolveSharedByDomain(host, version) {
-        const token = this.customDomainTokens.get(host.trim().toLowerCase());
+        const token = this.store.sqlite.findDocsDomain(host.trim().toLowerCase());
         if (!token)
             throw new NotFoundException({ code: 'DOMAIN_NOT_MAPPED', message: `No docs hub mapped to ${host}` });
         return this.getSharedCollection(token, version);
@@ -2088,9 +1964,10 @@ __decorate([
 __decorate([
     Delete('tunnels/:id'),
     RequireRole('EDITOR'),
-    __param(0, Param('id')),
+    __param(0, Req()),
+    __param(1, Param('id')),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String]),
+    __metadata("design:paramtypes", [Object, String]),
     __metadata("design:returntype", void 0)
 ], ExecutionAndSyncController.prototype, "deleteTunnel", null);
 __decorate([
@@ -2113,9 +1990,10 @@ __decorate([
 __decorate([
     Post('proxy/capture/:id/stop'),
     RequireRole('EDITOR'),
-    __param(0, Param('id')),
+    __param(0, Req()),
+    __param(1, Param('id')),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String]),
+    __metadata("design:paramtypes", [Object, String]),
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "stopCaptureSession", null);
 __decorate([
@@ -2192,7 +2070,8 @@ __decorate([
 ExecutionAndSyncController = __decorate([
     Controller(),
     __param(0, Inject(ControlPlaneStore)),
-    __metadata("design:paramtypes", [ControlPlaneStore])
+    __param(1, Inject(MonitorService)),
+    __metadata("design:paramtypes", [ControlPlaneStore, MonitorService])
 ], ExecutionAndSyncController);
 export { ExecutionAndSyncController };
 //# sourceMappingURL=execution-sync.controller.js.map

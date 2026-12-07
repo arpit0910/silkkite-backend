@@ -21,6 +21,8 @@ async function postTokenEndpoint(tokenUrl, formParams) {
     const body = new URLSearchParams(formParams);
     const res = await fetch(tokenUrl, {
         method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
         body: body.toString(),
     });

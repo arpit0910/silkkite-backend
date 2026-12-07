@@ -38,6 +38,7 @@ export declare function runCollection(params: {
 }): Promise<CollectionRunSummary>;
 export type LoadTestProfile = 'steady' | 'burst-spam' | 'spike' | 'ramp-up';
 export interface LoadTestSummary {
+    latencySamplesMs?: number[];
     runId: string;
     profile: LoadTestProfile;
     virtualUsers: number;
@@ -71,6 +72,7 @@ export declare function runLoadTest(params: {
     thinkTimeMs?: number;
     maxRequests?: number;
     maxP95Ms?: number;
+    includeLatencySamples?: boolean;
     minPassRate?: number;
     signal?: AbortSignal;
     allowUrlHost?: (url: URL) => Promise<void> | void;

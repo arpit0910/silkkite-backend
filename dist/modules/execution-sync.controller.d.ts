@@ -1,3 +1,4 @@
+import { MonitorService } from '../services/monitor.service.js';
 import type { Request, Response } from 'express';
 import { type AuthedRequest } from '../auth/auth.guard.js';
 import { type Collection, type RequestDefinition } from '../contracts/index.js';
@@ -5,12 +6,12 @@ import { type CollectionRunSummary } from '../engines/collection-runner/index.js
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare class ExecutionAndSyncController {
     private readonly store;
+    private readonly monitors;
     private readonly activeControllers;
     private readonly webhookEvents;
     private readonly mockLogs;
     private readonly statefulMockStore;
-    private readonly monitorAlertUrls;
-    constructor(store: ControlPlaneStore);
+    constructor(store: ControlPlaneStore, monitors: MonitorService);
     executeRequest(req: AuthedRequest, rawBody: unknown, response: Response): Promise<{
         status: "cancelled" | "completed" | "failed";
         contentType: string | null;
@@ -79,19 +80,6 @@ export declare class ExecutionAndSyncController {
     runCollectionEndpoint(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<CollectionRunSummary>;
     testAccessControl(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/security/access-control.js").AccessControlReport>;
     loadTestCollection(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/collection-runner/index.js").LoadTestSummary | {
-        runId: string;
-        distributed: boolean;
-        profile: "steady" | "burst-spam" | "spike" | "ramp-up";
-        virtualUsers: number;
-        totalRequests: number;
-        passedRequests: number;
-        failedRequests: number;
-        rateLimitedCount: number;
-        statusBreakdown: Record<string, number>;
-        passRate: number;
-        avgMs: number;
-        p95Ms: number;
-        slaPassed: boolean;
         nodeMetrics: {
             runnerId: string;
             runnerName: string;
@@ -103,6 +91,30 @@ export declare class ExecutionAndSyncController {
             avgMs: number;
             p95Ms: number;
         }[];
+        totalRequests: number;
+        passedRequests: number;
+        failedRequests: number;
+        passRate: number;
+        latencyMs: {
+            min: number;
+            max: number;
+            avg: number;
+            p50: number;
+            p95: number;
+            p99: number;
+        };
+        avgMs: number;
+        p95Ms: number;
+        durationMs: number;
+        rps: number;
+        statusBreakdown: Record<string, number>;
+        rateLimitedCount: number;
+        slaPassed: boolean;
+        slaFailures: string[];
+        runId: string;
+        distributed: boolean;
+        profile: "steady" | "burst-spam" | "spike" | "ramp-up";
+        virtualUsers: number;
     }>;
     scanSecrets(req: AuthedRequest, collectionId: string): {
         findings: import("../engines/import-export/index.js").SecretFinding[];
@@ -324,11 +336,13 @@ export declare class ExecutionAndSyncController {
             enabled: boolean;
             lastRunAt: string | null;
             lastStatus: string | null;
+            nextRunAt: string | null;
+            running: boolean;
+            lastAlertStatus: string | null;
             createdAt: string;
         }[];
     };
     createMonitor(req: AuthedRequest, rawBody: unknown): {
-        alertWebhookUrl: string | undefined;
         id: string;
         workspaceId: string;
         collectionId: string;
@@ -585,12 +599,12 @@ export declare class ExecutionAndSyncController {
     };
     listRunners(req: AuthedRequest, workspaceId?: string): {
         items: {
+            status: string;
             id: string;
             workspaceId: string;
             name: string;
             region: string;
             endpointUrl: string;
-            status: string;
             maxVUs: number;
             lastHeartbeatAt: string;
             capabilities: Record<string, unknown>;
@@ -636,16 +650,8 @@ export declare class ExecutionAndSyncController {
             lastHeartbeatAt: string;
         }[];
     };
-    registerTunnel(req: AuthedRequest, rawBody: unknown): {
-        id: string;
-        workspaceId: string;
-        name: string;
-        localTarget: string;
-        token: string;
-        status: "connected";
-        lastHeartbeatAt: string;
-    };
-    deleteTunnel(id: string): {
+    registerTunnel(req: AuthedRequest, rawBody: unknown): void;
+    deleteTunnel(req: AuthedRequest, id: string): {
         deleted: boolean;
     };
     private readonly proxyCapture;
@@ -661,7 +667,7 @@ export declare class ExecutionAndSyncController {
         }[];
     };
     startCaptureSession(req: AuthedRequest, rawBody: unknown): Promise<Omit<import("../engines/p9-enterprise/index.js").CaptureSession, "server">>;
-    stopCaptureSession(id: string): Promise<{
+    stopCaptureSession(req: AuthedRequest, id: string): Promise<{
         id: string;
         workspaceId: string;
         port: number;
@@ -760,7 +766,6 @@ export declare class ExecutionAndSyncController {
         };
         importedCount: number;
     };
-    private readonly customDomainTokens;
     registerDocsDomain(req: AuthedRequest, collectionId: string, rawBody: unknown): {
         customDomain: string;
         token: string;

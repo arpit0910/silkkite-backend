@@ -306,6 +306,7 @@ export async function runLoadTest(params) {
         durationMs,
         rps: Number(((totalRequests / durationMs) * 1000).toFixed(2)),
         latencyMs,
+        ...(params.includeLatencySamples ? { latencySamplesMs: latencies } : {}),
         slaPassed: slaFailures.length === 0,
         slaFailures,
     };

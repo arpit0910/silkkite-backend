@@ -387,7 +387,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 email: 'founder@acme.test',
-                password: 'super-secret-password',
+                password: 'super-secret-password-123',
                 displayName: 'Founder',
                 teamName: 'Acme Core',
             }),
@@ -396,7 +396,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
         const loginFounder = await fetch(`${apiBaseUrl}/auth/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: 'founder@acme.test', password: 'super-secret-password' }),
+            body: JSON.stringify({ email: 'founder@acme.test', password: 'super-secret-password-123' }),
         }).then((r) => r.json());
         expect(loginFounder.user.organisationId).toBe(regAlice.user.organisationId);
         const newTeam = await fetch(`${apiBaseUrl}/organisations`, {
@@ -415,7 +415,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
         const regJoiner = await fetch(`${apiBaseUrl}/auth/register`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ email: 'joiner@acme.test', password: 'joiner-password' }),
+            body: JSON.stringify({ email: 'joiner@acme.test', password: 'joiner-password-123' }),
         }).then((r) => r.json());
         const accepted = await fetch(`${apiBaseUrl}/invitations/accept`, {
             method: 'POST',
@@ -1246,8 +1246,9 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminRes.accessToken}` },
             body: JSON.stringify({}),
-        }).then((r) => r.json());
-        expect(gitPush.remoteStatus).toBe('snapshot-saved');
+        });
+        expect(gitPush.status).toBe(400);
+        expect(await gitPush.json()).toMatchObject({ code: 'GIT_TOKEN_REQUIRED' });
         // P8-06: Distributed Runner Registration
         const runner = await fetch(`${apiBaseUrl}/runners/register`, {
             method: 'POST',
@@ -1266,8 +1267,9 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminRes.accessToken}` },
             body: JSON.stringify({ workspaceId: wsId, name: 'Dev Tunnel', localTarget: 'http://localhost:8080' }),
-        }).then((r) => r.json());
-        expect(tunnel.token).toContain('sk_tun_');
+        });
+        expect(tunnel.status).toBe(400);
+        expect(await tunnel.json()).toMatchObject({ code: 'LOCAL_AGENT_PAIRING_REQUIRED' });
         // P8-09: Org Governance Policy & Analytics
         const analytics = await fetch(`${apiBaseUrl}/organisations/${orgId}/analytics`, {
             headers: { Authorization: `Bearer ${adminRes.accessToken}` },

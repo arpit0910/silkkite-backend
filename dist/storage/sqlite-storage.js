@@ -1,7 +1,7 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, backup } from 'node:sqlite';
 import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, RunResultSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
 const MIGRATIONS = [
     {
@@ -372,6 +372,53 @@ const MIGRATIONS = [
       );
     `,
     },
+    {
+        version: 10,
+        name: '010_application_crash_reports',
+        sql: `
+      CREATE TABLE application_crash_reports (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        error_name TEXT NOT NULL,
+        location TEXT NOT NULL,
+        frames_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX idx_crash_reports_time ON application_crash_reports(created_at DESC);
+    `,
+    },
+    {
+        version: 11,
+        name: '011_seeded_platform_admins',
+        sql: 'ALTER TABLE users ADD COLUMN platform_admin_seeded_at TEXT;',
+    },
+    {
+        version: 12, name: '012_durable_monitors', sql: `
+      ALTER TABLE monitors ADD COLUMN next_run_at TEXT;
+      ALTER TABLE monitors ADD COLUMN lease_until TEXT;
+      ALTER TABLE monitors ADD COLUMN lease_owner TEXT;
+      ALTER TABLE monitors ADD COLUMN alert_webhook_url TEXT;
+      ALTER TABLE monitors ADD COLUMN last_alert_status TEXT;
+      UPDATE monitors SET next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(last_run_at, created_at), '+' || interval_minutes || ' minutes');
+      CREATE INDEX idx_monitors_due ON monitors(enabled, next_run_at);
+    `,
+    },
+    {
+        version: 13, name: '013_operator_security_and_incidents', sql: `
+      ALTER TABLE users ADD COLUMN mfa_secret TEXT;
+      ALTER TABLE users ADD COLUMN mfa_pending_secret TEXT;
+      ALTER TABLE users ADD COLUMN mfa_last_step INTEGER NOT NULL DEFAULT -1;
+      ALTER TABLE users ADD COLUMN mfa_recovery_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE application_crash_reports ADD COLUMN fingerprint TEXT;
+      ALTER TABLE application_crash_reports ADD COLUMN release_id TEXT NOT NULL DEFAULT 'unknown';
+      ALTER TABLE application_crash_reports ADD COLUMN request_id TEXT;
+      ALTER TABLE application_crash_reports ADD COLUMN resolved_at TEXT;
+      CREATE INDEX idx_crash_fingerprint ON application_crash_reports(fingerprint);
+      CREATE TABLE platform_audit (id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, action TEXT NOT NULL, resource_id TEXT NOT NULL, created_at TEXT NOT NULL);
+    `,
+    },
+    { version: 14, name: '014_email_delivery_health', sql: `CREATE TABLE email_delivery_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, delivered INTEGER NOT NULL, created_at TEXT NOT NULL);` },
+    { version: 15, name: '015_persistent_docs_domains', sql: `CREATE TABLE docs_domains (host TEXT PRIMARY KEY, collection_id TEXT NOT NULL, token TEXT NOT NULL);` },
 ];
 export class ConflictError extends Error {
     code = 'VERSION_CONFLICT';
@@ -396,6 +443,29 @@ export class SqliteStorage {
         this.db.exec('PRAGMA journal_mode = WAL;');
         this.runMigrations();
     }
+    async backupTo(path) {
+        await backup(this.db, path);
+        const copy = new DatabaseSync(path, { readOnly: true });
+        try {
+            if (copy.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok')
+                throw new Error('Backup integrity check failed.');
+        }
+        finally {
+            copy.close();
+        }
+    }
+    checkReadiness() {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            this.db.prepare('SELECT COUNT(*) FROM schema_migrations').get();
+            this.db.exec('ROLLBACK');
+            return true;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
+    }
     runMigrations() {
         this.db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);');
         const applied = new Set(this.db.prepare('SELECT version FROM schema_migrations').all().map((r) => r.version));
@@ -414,6 +484,18 @@ export class SqliteStorage {
                 this.db.exec('ROLLBACK;');
                 throw err;
             }
+        }
+    }
+    transaction(operation) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const value = operation();
+            this.db.exec('COMMIT');
+            return value;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
         }
     }
     close() {
@@ -879,6 +961,102 @@ export class SqliteStorage {
             .prepare('INSERT OR REPLACE INTO tombstones (entity_type, entity_id, deleted_at) VALUES (?, ?, ?)')
             .run(entityType, entityId, new Date().toISOString());
     }
+    recordEmailDelivery(kind, delivered) {
+        this.db.prepare('INSERT INTO email_delivery_events (kind, delivered, created_at) VALUES (?, ?, ?)').run(kind, delivered ? 1 : 0, new Date().toISOString());
+        this.db.prepare('DELETE FROM email_delivery_events WHERE id NOT IN (SELECT id FROM email_delivery_events ORDER BY id DESC LIMIT 500)').run();
+    }
+    emailDeliveryHealth() {
+        return this.db.prepare(`SELECT COUNT(*) AS attempts24h, COALESCE(SUM(CASE WHEN delivered = 0 THEN 1 ELSE 0 END),0) AS failures24h,
+      MAX(CASE WHEN delivered = 1 THEN created_at END) AS lastSuccess, MAX(CASE WHEN delivered = 0 THEN created_at END) AS lastFailure
+      FROM email_delivery_events WHERE created_at >= ?`).get(new Date(Date.now() - 86400_000).toISOString());
+    }
+    resetAdminMfa(userId) {
+        this.db.prepare("UPDATE users SET mfa_secret = NULL, mfa_pending_secret = NULL, mfa_recovery_json = '[]', mfa_last_step = -1 WHERE id = ?").run(userId);
+        this.clearActiveSession(userId);
+    }
+    getAdminMfa(userId) {
+        return this.db.prepare('SELECT mfa_secret AS secret, mfa_pending_secret AS pending, mfa_recovery_json AS recoveryJson FROM users WHERE id = ?').get(userId);
+    }
+    setMfaPending(userId, secret) { this.db.prepare('UPDATE users SET mfa_pending_secret = ? WHERE id = ? AND mfa_secret IS NULL').run(secret, userId); }
+    confirmMfa(userId, pending, codes, step) {
+        return this.db.prepare('UPDATE users SET mfa_secret = mfa_pending_secret, mfa_pending_secret = NULL, mfa_recovery_json = ?, mfa_last_step = ? WHERE id = ? AND mfa_pending_secret = ? AND mfa_secret IS NULL')
+            .run(JSON.stringify(codes), step, userId, pending).changes > 0;
+    }
+    consumeMfaStep(userId, step) { return this.db.prepare('UPDATE users SET mfa_last_step = ? WHERE id = ? AND mfa_last_step < ?').run(step, userId, step).changes > 0; }
+    consumeRecoveryCode(userId, digest) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const row = this.getAdminMfa(userId);
+            const codes = JSON.parse(row?.recoveryJson || '[]');
+            const found = codes.includes(digest);
+            if (found)
+                this.db.prepare('UPDATE users SET mfa_recovery_json = ? WHERE id = ?').run(JSON.stringify(codes.filter(code => code !== digest)), userId);
+            this.db.exec('COMMIT');
+            return found;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
+    }
+    recordPlatformAudit(id, actorId, action, resourceId = '') {
+        this.db.prepare('INSERT INTO platform_audit VALUES (?, ?, ?, ?, ?)').run(id, actorId, action, resourceId, new Date().toISOString());
+        this.db.prepare('DELETE FROM platform_audit WHERE id NOT IN (SELECT id FROM platform_audit ORDER BY created_at DESC, rowid DESC LIMIT 10000)').run();
+    }
+    listPlatformAudit(offset) {
+        return { items: this.db.prepare('SELECT id, actor_id AS actorId, action, resource_id AS resourceId, created_at AS createdAt FROM platform_audit ORDER BY created_at DESC, rowid DESC LIMIT 50 OFFSET ?').all(offset), total: this.db.prepare('SELECT COUNT(*) AS n FROM platform_audit').get().n };
+    }
+    listIncidents(offset) {
+        return { items: this.db.prepare(`SELECT COALESCE(fingerprint, id) AS fingerprint, source, error_name AS errorName, location, release_id AS releaseId,
+      COUNT(*) AS occurrences, MIN(created_at) AS firstSeen, MAX(created_at) AS lastSeen,
+      CASE WHEN SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END) > 0 THEN 'open' ELSE 'resolved' END AS status
+      FROM application_crash_reports GROUP BY COALESCE(fingerprint, id) ORDER BY MAX(created_at) DESC LIMIT 50 OFFSET ?`).all(offset),
+            total: this.db.prepare('SELECT COUNT(DISTINCT COALESCE(fingerprint,id)) AS n FROM application_crash_reports').get().n };
+    }
+    resolveIncident(fingerprint) { return this.db.prepare('UPDATE application_crash_reports SET resolved_at = ? WHERE fingerprint = ? OR (fingerprint IS NULL AND id = ?)').run(new Date().toISOString(), fingerprint, fingerprint).changes > 0; }
+    getPlatformOverview() {
+        this.pruneApplicationCrashes();
+        const since24h = new Date(Date.now() - 86400_000).toISOString();
+        return this.db.prepare(`SELECT
+      (SELECT COUNT(*) FROM users) AS users,
+      (SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL) AS verifiedUsers,
+      (SELECT COUNT(*) FROM users WHERE created_at >= ?) AS newUsers7d,
+      (SELECT COUNT(*) FROM organisations) AS teams,
+      (SELECT COUNT(*) FROM workspaces) AS workspaces,
+      (SELECT COUNT(*) FROM collections) AS collections,
+      (SELECT COUNT(*) FROM requests) AS requests,
+      (SELECT COUNT(*) FROM run_history WHERE started_at >= ?) AS runs24h,
+      (SELECT COUNT(*) FROM run_history WHERE started_at >= ? AND (status = 'failed' OR status_code >= 400)) AS failedRuns24h,
+      (SELECT COUNT(*) FROM application_crash_reports WHERE created_at >= ?) AS crashes24h
+    `).get(new Date(Date.now() - 7 * 86400_000).toISOString(), since24h, since24h, since24h);
+    }
+    listPlatformUsers(search, offset) {
+        const where = "instr(lower(email || ' ' || display_name), lower(?)) > 0";
+        const total = this.db.prepare(`SELECT COUNT(*) AS count FROM users WHERE ${where}`).get(search).count;
+        const items = this.db.prepare(`SELECT id, email, display_name AS displayName, created_at AS createdAt,
+      email_verified_at AS verifiedAt, (SELECT COUNT(*) FROM org_members WHERE user_id = users.id) AS teamCount
+      FROM users WHERE ${where} ORDER BY created_at DESC, id DESC LIMIT 50 OFFSET ?`).all(search, offset);
+        return { items, total };
+    }
+    recordApplicationCrash(report) {
+        const now = new Date().toISOString();
+        const release = report.releaseId || process.env.RELEASE_ID || 'development';
+        const fingerprint = createHash('sha256').update(JSON.stringify([report.source, report.errorName, report.location, report.frames, release])).digest('hex');
+        this.db.prepare('INSERT INTO application_crash_reports (id, source, error_name, location, frames_json, created_at, fingerprint, release_id, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            .run(report.id, report.source, report.errorName, report.location, JSON.stringify(report.frames), now, fingerprint, release.slice(0, 100), report.requestId || null);
+        this.pruneApplicationCrashes();
+    }
+    pruneApplicationCrashes() {
+        this.db.prepare('DELETE FROM application_crash_reports WHERE created_at < ? OR id NOT IN (SELECT id FROM application_crash_reports ORDER BY created_at DESC, rowid DESC LIMIT 1000)')
+            .run(new Date(Date.now() - 30 * 86400_000).toISOString());
+    }
+    listApplicationCrashes(offset) {
+        this.pruneApplicationCrashes();
+        const total = this.db.prepare('SELECT COUNT(*) AS count FROM application_crash_reports').get().count;
+        const items = this.db.prepare(`SELECT id, source, error_name AS errorName, location, frames_json AS framesJson,
+      created_at AS createdAt, release_id AS releaseId, request_id AS requestId FROM application_crash_reports ORDER BY created_at DESC, rowid DESC LIMIT 50 OFFSET ?`).all(offset);
+        return { total, items: items.map(({ framesJson, ...row }) => ({ ...row, frames: JSON.parse(framesJson) })) };
+    }
     createUser(user) {
         this.db
             .prepare('INSERT INTO users (id, email, display_name, password_hash, created_at) VALUES (?, ?, ?, ?, ?)')
@@ -897,6 +1075,36 @@ export class SqliteStorage {
             passwordHash: row.password_hash,
             createdAt: row.created_at,
         };
+    }
+    isPlatformAdminSeeded(userId) {
+        const row = this.db.prepare('SELECT platform_admin_seeded_at FROM users WHERE id = ?').get(userId);
+        return Boolean(row?.platform_admin_seeded_at);
+    }
+    seedPlatformAdmin(input) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const existing = this.findUserByEmail(input.email);
+            if (existing && this.isPlatformAdminSeeded(existing.id)) {
+                this.db.exec('COMMIT');
+                return 'unchanged';
+            }
+            const now = new Date().toISOString();
+            const id = existing?.id ?? input.id;
+            if (!existing)
+                this.createUser({ ...input, createdAt: now });
+            this.db.prepare('UPDATE users SET password_hash = ?, email_verified_at = ?, platform_admin_seeded_at = ? WHERE id = ?')
+                .run(input.passwordHash, now, now, id);
+            this.clearActiveSession(id);
+            this.db.prepare('DELETE FROM password_resets WHERE user_id = ?').run(id);
+            this.db.prepare('DELETE FROM email_verifications WHERE user_id = ?').run(id);
+            this.db.prepare('UPDATE personal_access_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, id);
+            this.db.exec('COMMIT');
+            return existing ? 'provisioned' : 'created';
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
     }
     updateUserPassword(userId, passwordHash) {
         this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
@@ -1057,15 +1265,38 @@ export class SqliteStorage {
             .run(id, organisationId);
         return res.changes > 0;
     }
+    configureMonitor(id, alertUrl) {
+        this.db.prepare("UPDATE monitors SET alert_webhook_url = ?, next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+' || interval_minutes || ' minutes') WHERE id = ?")
+            .run(alertUrl, id);
+    }
+    dueMonitorIds(now) {
+        return this.db.prepare('SELECT id FROM monitors WHERE enabled = 1 AND next_run_at <= ? AND (lease_until IS NULL OR lease_until <= ?) ORDER BY next_run_at LIMIT 10').all(now, now).map(row => row.id);
+    }
+    claimMonitor(id, owner, now, scheduled) {
+        return this.db.prepare(`UPDATE monitors SET lease_owner = ?, lease_until = ? WHERE id = ? AND enabled = 1
+      AND (lease_until IS NULL OR lease_until <= ?) AND (? = 0 OR next_run_at <= ?)`)
+            .run(owner, new Date(new Date(now).getTime() + 150_000).toISOString(), id, now, scheduled ? 1 : 0, now).changes > 0;
+    }
+    monitorExecution(id) {
+        return this.db.prepare(`SELECT id, workspace_id AS workspaceId, collection_id AS collectionId, name,
+      interval_minutes AS intervalMinutes, alert_webhook_url AS alertWebhookUrl FROM monitors WHERE id = ?`).get(id);
+    }
+    finishMonitor(id, owner, status, alertStatus) {
+        const now = new Date().toISOString();
+        this.db.prepare(`UPDATE monitors SET last_run_at = ?, last_status = ?, last_alert_status = ?,
+      next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', ?, '+' || interval_minutes || ' minutes'), lease_owner = NULL, lease_until = NULL
+      WHERE id = ? AND lease_owner = ?`).run(now, status, alertStatus, now, id, owner);
+    }
     saveMonitor(m) {
         this.db
-            .prepare(`INSERT OR REPLACE INTO monitors (id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .prepare(`INSERT INTO monitors (id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, interval_minutes=excluded.interval_minutes,
+         enabled=excluded.enabled, last_run_at=excluded.last_run_at, last_status=excluded.last_status`)
             .run(m.id, m.workspaceId, m.collectionId, m.name, m.intervalMinutes, m.enabled ? 1 : 0, m.lastRunAt ?? null, m.lastStatus ?? null, m.createdAt);
     }
     listMonitors(workspaceId) {
         const rows = this.db
-            .prepare(`SELECT id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at
+            .prepare(`SELECT id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at, next_run_at, lease_until, last_alert_status
          FROM monitors WHERE workspace_id = ? ORDER BY created_at DESC`)
             .all(workspaceId);
         return rows.map((r) => ({
@@ -1077,6 +1308,9 @@ export class SqliteStorage {
             enabled: Boolean(r.enabled),
             lastRunAt: r.last_run_at,
             lastStatus: r.last_status,
+            nextRunAt: r.next_run_at,
+            running: Boolean(r.lease_until && r.lease_until > new Date().toISOString()),
+            lastAlertStatus: r.last_alert_status,
             createdAt: r.created_at,
         }));
     }
@@ -1358,6 +1592,13 @@ export class SqliteStorage {
            capabilities_json = excluded.capabilities_json`)
             .run(node.id, node.workspaceId, node.name, node.region, node.endpointUrl, node.status, node.maxVUs, node.lastHeartbeatAt, JSON.stringify(node.capabilities ?? {}), node.createdAt);
         return node;
+    }
+    saveDocsDomain(host, collectionId, token) {
+        return this.db.prepare(`INSERT INTO docs_domains (host, collection_id, token) VALUES (?, ?, ?)
+      ON CONFLICT(host) DO UPDATE SET token = excluded.token WHERE docs_domains.collection_id = excluded.collection_id`).run(host, collectionId, token).changes > 0;
+    }
+    findDocsDomain(host) {
+        return this.db.prepare('SELECT token FROM docs_domains WHERE host = ?').get(host)?.token;
     }
     deleteRunnerNode(id) {
         return this.db.prepare('DELETE FROM runner_nodes WHERE id = ?').run(id).changes > 0;
