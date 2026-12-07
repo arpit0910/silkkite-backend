@@ -1,3 +1,5 @@
+import { matchTotpStep, openMfa, recoveryDigest } from '../auth/mfa.js';
+import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import {
   BadRequestException,
   Body,
@@ -24,6 +26,8 @@ import { z } from 'zod';
 import { Public, RequireRole, type AuthedRequest } from '../auth/auth.guard.js';
 import type { AccountEmailKind, EmailDetails } from '../auth/email-template.js';
 import { AccountEmail } from '../auth/account-email.js';
+import { isPlatformAdminEmail } from '../auth/platform-admin.js';
+import { PasswordSchema } from '../auth/password-policy.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import { newId, signSessionToken } from '../auth/session.js';
 import {
@@ -46,12 +50,13 @@ const DevLoginSchema = z.object({
 
 const RegisterSchema = z.object({
   email: z.string().email(),
-  password: z.string().min(6).max(128),
+  password: PasswordSchema,
   displayName: z.string().min(1).max(120).optional(),
   teamName: z.string().min(1).max(120).optional(),
 });
 
 const PasswordLoginSchema = z.object({
+  otp: z.string().max(40).optional(),
   email: z.string().email(),
   password: z.string().min(1),
   organisationId: z.string().min(1).optional(),
@@ -63,7 +68,7 @@ const ForgotPasswordSchema = z.object({
 
 const ResetPasswordSchema = z.object({
   token: z.string().min(1).max(256),
-  newPassword: z.string().min(6).max(128),
+  newPassword: PasswordSchema,
 });
 
 const SwitchOrgSchema = z.object({
@@ -136,8 +141,8 @@ export class IdentityController {
   @Public()
   @Get('health/ready')
   ready() {
-    const workspaces = this.store.sqlite.listWorkspaces();
-    return { status: 'ready', storage: 'sqlite', workspaceCount: workspaces.length };
+    this.store.sqlite.checkReadiness();
+    return { status: 'ready', storage: 'sqlite' };
   }
 
   @Public()
@@ -212,6 +217,9 @@ export class IdentityController {
   async register(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
     const input = RegisterSchema.parse(rawBody);
     const normalizedEmail = input.email.toLowerCase();
+    if (isPlatformAdminEmail(normalizedEmail)) {
+      throw new ForbiddenException({ code: 'ADMIN_EMAIL_RESERVED', message: 'This email is reserved for a platform administrator account. Contact the platform operator.' });
+    }
     if (this.store.sqlite.findUserByEmail(normalizedEmail)) {
       throw new ConflictException({ code: 'EMAIL_EXISTS', message: 'An account with this email already exists' });
     }
@@ -269,10 +277,35 @@ export class IdentityController {
   @Public()
   @Post('auth/login')
   loginWithPassword(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    return this.createPasswordSession(req, rawBody);
+  }
+
+  @Public()
+  @Post('platform-admin/login')
+  platformAdminLogin(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    return this.createPasswordSession(req, rawBody, true);
+  }
+
+  private createPasswordSession(req: AuthedRequest, rawBody: unknown, platformAdmin = false) {
     const input = PasswordLoginSchema.parse(rawBody);
     const user = this.store.sqlite.findUserByEmail(input.email);
     if (!user || !verifyPassword(input.password, user.passwordHash)) {
       throw new UnauthorizedException({ code: 'INVALID_CREDENTIALS', message: 'Invalid email or password' });
+    }
+
+    if (platformAdmin && (!isPlatformAdminEmail(user.email) || !this.store.sqlite.isPlatformAdminSeeded(user.id) || !this.store.sqlite.isEmailVerified(user.id))) {
+      throw new UnauthorizedException({ code: 'INVALID_ADMIN_CREDENTIALS', message: 'Sign in with a seeded account authorised for platform administration.' });
+    }
+
+    let platformMfa = false;
+    if (platformAdmin) {
+      const mfa = this.store.sqlite.getAdminMfa(user.id);
+      if (mfa?.secret) {
+        const step = matchTotpStep(openMfa(mfa.secret, user.id), input.otp || '');
+        platformMfa = step !== null ? this.store.sqlite.consumeMfaStep(user.id, step) : /^[A-Fa-f0-9-]{16,40}$/.test(input.otp || '') && this.store.sqlite.consumeRecoveryCode(user.id, recoveryDigest(input.otp!));
+        if (!platformMfa) throw new UnauthorizedException({ code: 'ADMIN_OTP_REQUIRED', message: 'Enter a fresh authenticator code or an unused recovery code.' });
+      }
+      this.store.sqlite.recordPlatformAudit(newId('audit'), user.id, platformMfa ? 'admin.login.mfa' : 'admin.login.enrollment');
     }
 
     const userOrgs = this.findUserMemberships(user.id, user.email);
@@ -308,6 +341,7 @@ export class IdentityController {
       organisationId: target.organisationId,
       role: target.role,
       sid,
+      ...(platformMfa ? { platformMfa: true } : {}),
     });
 
     return {
@@ -325,9 +359,11 @@ export class IdentityController {
   private async deliverEmail(email: string, kind: AccountEmailKind, token = '', details: EmailDetails = {}): Promise<boolean> {
     try {
       const sent = await this.accountEmail.send(email, kind, token, details);
+      try { this.store.sqlite.recordEmailDelivery(kind, sent); } catch { /* Delivery itself remains authoritative if diagnostics fail. */ }
       if (!sent) console.warn(`[auth-email] ${kind} email not sent; check SMTP configuration and recipient acceptance.`);
       return sent;
     } catch {
+      try { this.store.sqlite.recordEmailDelivery(kind, false); } catch { /* Do not interrupt recovery. */ }
       console.warn(`[auth-email] ${kind} email delivery failed; check SMTP configuration.`);
       return false;
     }
@@ -636,6 +672,7 @@ export class IdentityController {
   @Post('oauth2/pkce/exchange')
   async exchangeOAuth2Pkce(@Body() rawBody: unknown) {
     const input = OAuth2PkceExchangeSchema.parse(rawBody);
+    await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
     const pending = this.pkceStates.get(input.state);
     this.pkceStates.delete(input.state);
     if (!pending || pending.expiresAt < Date.now()) {
@@ -661,6 +698,7 @@ export class IdentityController {
   @Post('oauth2/client-credentials')
   async exchangeOAuth2ClientCreds(@Body() rawBody: unknown) {
     const input = OAuth2ClientCredsSchema.parse(rawBody);
+    await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
     try {
       return await exchangeClientCredentials(input);
     } catch (err) {
@@ -674,6 +712,7 @@ export class IdentityController {
   @Post('oauth2/refresh')
   async refreshOAuth2(@Body() rawBody: unknown) {
     const input = OAuth2RefreshSchema.parse(rawBody);
+    await validateExecutionTarget(new URL(input.tokenUrl)).catch(() => { throw new BadRequestException('OAuth token endpoint is blocked by the execution policy. Use an endpoint reachable by the backend.'); });
     try {
       return await refreshOAuth2Token(input);
     } catch (err) {

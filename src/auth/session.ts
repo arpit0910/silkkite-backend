@@ -8,6 +8,7 @@ export interface AuthSessionUser {
   organisationId: string;
   role: Role;
   sid?: string;
+  platformMfa?: boolean;
 }
 
 export interface OrganisationRecord {
@@ -117,6 +118,7 @@ export function verifySessionToken(token: string): AuthSessionUser | null {
       organisationId: parsed.organisationId,
       role: parsed.role,
       ...(parsed.sid ? { sid: parsed.sid } : {}),
+      ...(parsed.platformMfa === true ? { platformMfa: true } : {}),
     };
   } catch {
     return null;

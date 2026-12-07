@@ -1,3 +1,5 @@
+import { validateExecutionTarget } from '../engines/request-engine/egress.js';
+import { MonitorService } from '../services/monitor.service.js';
 import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
 import {
   All,
@@ -17,9 +19,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { lookup } from 'node:dns/promises';
 import type { Request, Response } from 'express';
-import { isIP } from 'node:net';
 import { z } from 'zod';
 import { Public, RequireRole, type AuthedRequest } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
@@ -62,66 +62,6 @@ import { AccessControlInputSchema, resolveAccessIdentities, runAccessControlChec
 import { inspectSseStream, inspectWebSocket, invokeGrpcUnary, parseProtoSchema } from '../engines/protocol-engine/streams.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 
-function isBlockedIpAddress(ip: string): boolean {
-  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (normalized === '::1' || normalized === '::') return true;
-  if (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:')) return true;
-  let v4Candidate = normalized.startsWith('::ffff:') ? normalized.slice(7) : normalized;
-  const hexMapped = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Candidate);
-  if (hexMapped) {
-    const hi = parseInt(hexMapped[1]!, 16);
-    const lo = parseInt(hexMapped[2]!, 16);
-    v4Candidate = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  const parts = v4Candidate.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
-async function validateExecutionTarget(url: URL): Promise<void> {
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw {
-      category: 'policy_blocked',
-      code: 'DISALLOWED_PROTOCOL',
-      message: `Protocol "${url.protocol}" is not permitted`,
-    };
-  }
-  const allowLocalhost = process.env.ALLOW_LOCALHOST_EXECUTION === 'true';
-  const allowPrivate = process.env.REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS === 'true';
-  if (allowPrivate) return;
-
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (allowLocalhost && (host === '127.0.0.1' || host === 'localhost' || host === '::1')) return;
-
-  if (isIP(host)) {
-    if (isBlockedIpAddress(host)) {
-      throw {
-        category: 'policy_blocked',
-        code: 'SSRF_BLOCKED_IP',
-        message: `Target IP "${host}" is blocked by egress policy`,
-      };
-    }
-    return;
-  }
-
-  const resolved = await lookup(host, { all: true });
-  for (const record of resolved) {
-    if (isBlockedIpAddress(record.address)) {
-      throw {
-        category: 'policy_blocked',
-        code: 'SSRF_BLOCKED_DNS',
-        message: `Target hostname "${host}" resolved to blocked address`,
-      };
-    }
-  }
-}
-
 const ImportPayloadSchema = z.object({
   workspaceId: z.string().min(1),
   format: z.enum(['postman-v2.1', 'postman-environment', 'postpecker-native', 'curl', 'openapi-3', 'asyncapi', 'har', 'insomnia', 'bruno']),
@@ -162,9 +102,8 @@ export class ExecutionAndSyncController {
     Array<{ id: string; method: string; path: string; statusCode: number; stateful: boolean; timestamp: string }>
   >();
   private readonly statefulMockStore = new Map<string, Array<Record<string, unknown>>>();
-  private readonly monitorAlertUrls = new Map<string, string>();
 
-  constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore) { }
+  constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore, @Inject(MonitorService) private readonly monitors: MonitorService) { }
 
   @Post('runs/execute')
   @RequireRole('TESTER')
@@ -1393,10 +1332,8 @@ export class ExecutionAndSyncController {
       createdAt: new Date().toISOString(),
     };
     this.store.sqlite.saveMonitor(monitor);
-    if (input.alertWebhookUrl) {
-      this.monitorAlertUrls.set(monitor.id, input.alertWebhookUrl);
-    }
-    return { ...monitor, alertWebhookUrl: input.alertWebhookUrl };
+    this.store.sqlite.configureMonitor(monitor.id, input.alertWebhookUrl ?? null);
+    return monitor;
   }
 
   @Post('monitors/:id/trigger')
@@ -1410,44 +1347,7 @@ export class ExecutionAndSyncController {
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
     const monitor = this.store.sqlite.listMonitors(ws.id).find((m) => m.id === id);
     if (!monitor) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
-    const col = this.store.getCollectionForOrg(monitor.collectionId, req.authUser.organisationId);
-    if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-    const requests = this.store.sqlite.listRequests(monitor.collectionId);
-    const summary = await runCollection({
-      runId: newId('mrun'),
-      requests,
-      workspaceAuth: ws.defaultAuth,
-      allowUrlHost: validateExecutionTarget,
-    });
-    this.store.sqlite.saveMonitor({
-      ...monitor,
-      lastRunAt: summary.finishedAt,
-      lastStatus: summary.status,
-    });
-    let alertDispatched = false;
-    const alertUrl = this.monitorAlertUrls.get(monitor.id);
-    if (alertUrl && (summary.status !== 'completed' || summary.failedRequests > 0 || summary.failedAssertions > 0)) {
-      try {
-        await validateExecutionTarget(new URL(alertUrl));
-        await fetch(alertUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: `Postpecker Monitor "${monitor.name}" failed: ${summary.failedRequests} failed requests, ${summary.failedAssertions} failed assertions.`,
-            monitorId: monitor.id,
-            monitorName: monitor.name,
-            status: summary.status,
-            failedRequests: summary.failedRequests,
-            failedAssertions: summary.failedAssertions,
-            timestamp: new Date().toISOString(),
-          }),
-        });
-        alertDispatched = true;
-      } catch {
-        alertDispatched = false;
-      }
-    }
-    return { monitorId: monitor.id, summary, alertDispatched };
+    return this.monitors.execute(monitor.id, false);
   }
 
   @Delete('monitors/:id')

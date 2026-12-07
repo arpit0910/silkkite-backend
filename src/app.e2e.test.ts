@@ -419,7 +419,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: 'founder@acme.test',
-        password: 'super-secret-password',
+        password: 'super-secret-password-123',
         displayName: 'Founder',
         teamName: 'Acme Core',
       }),
@@ -429,7 +429,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
     const loginFounder = await fetch(`${apiBaseUrl}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'founder@acme.test', password: 'super-secret-password' }),
+      body: JSON.stringify({ email: 'founder@acme.test', password: 'super-secret-password-123' }),
     }).then((r) => r.json() as Promise<{ accessToken: string; user: { organisationId: string } }>);
     expect(loginFounder.user.organisationId).toBe(regAlice.user.organisationId);
 
@@ -451,7 +451,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
     const regJoiner = await fetch(`${apiBaseUrl}/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'joiner@acme.test', password: 'joiner-password' }),
+      body: JSON.stringify({ email: 'joiner@acme.test', password: 'joiner-password-123' }),
     }).then((r) => r.json() as Promise<{ accessToken: string }>);
 
     const accepted = await fetch(`${apiBaseUrl}/invitations/accept`, {
