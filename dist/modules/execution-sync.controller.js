@@ -10,6 +10,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { AiDiagnosticsSchema } from '../engines/p9-enterprise/ai-diagnostics.js';
 import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from '../engines/collection-runner/distributed.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { MonitorService } from '../services/monitor.service.js';
@@ -1499,10 +1500,10 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
     async aiGenerate(rawBody) {
         const body = z
             .object({
-            mode: z.enum(['request', 'tests', 'openapi']).default('request'),
-            prompt: z.string().min(1),
+            mode: z.enum(['request', 'tests', 'openapi', 'debug']).default('request'),
+            prompt: z.string().min(1).max(20_000),
+            diagnostics: AiDiagnosticsSchema.optional(),
             apiKey: z.string().optional(),
-            baseUrl: z.string().optional(),
             model: z.string().optional(),
         })
             .parse(rawBody);

@@ -315,6 +315,17 @@ export declare class SqliteStorage {
         createdAt: string;
         config?: Record<string, unknown>;
     } | null;
+    publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string): void;
+    listCatalogEntries(organisationId: string): Array<{
+        collectionId: string;
+        organisationId: string;
+        name: string;
+        description: string;
+        requestCount: number;
+        publishedBy: string;
+        publishedAt: string;
+    }>;
+    unpublishCatalogEntry(collectionId: string, organisationId: string): boolean;
     listApiSpecs(workspaceId: string): Array<{
         id: string;
         workspaceId: string;

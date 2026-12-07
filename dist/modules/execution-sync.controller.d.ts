@@ -962,8 +962,9 @@ export declare class ExecutionAndSyncController {
         html: string;
     };
     aiGenerate(rawBody: unknown): Promise<{
-        mode: "request" | "tests" | "openapi";
+        mode: "request" | "tests" | "openapi" | "debug";
         provider: "openai-compatible" | "builtin";
+        warning?: string;
         output: string;
         requestDraft?: {
             name: string;

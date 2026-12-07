@@ -67,6 +67,23 @@ describe('Premium feature security and data integrity (real HTTP)', () => {
     afterAll(async () => { await close?.(); if (server)
         await new Promise((resolve) => server.close(() => resolve())); if (dir)
         rmSync(dir, { recursive: true, force: true }); process.env = originalEnv; });
+    it('protects spec review and catalog lifecycle with tenant and role checks', async () => {
+        const content = JSON.stringify({ openapi: '3.1.0', info: { title: 'Review', version: '1.0.0' }, paths: { '/health': { get: { responses: { '200': { description: 'OK' } } } } } });
+        const created = await request('a', '/specs', { workspaceId: 'ws-a', name: 'Review fixture', content });
+        expect(created.status).toBe(201);
+        const saved = await created.json();
+        expect((await request('b', `/specs/${saved.id}/review`, { content })).status).toBe(404);
+        expect((await request('viewer', `/specs/${saved.id}/review`, { content })).status).toBe(201);
+        expect((await request('viewer', `/specs/${saved.id}`, { content }, 'PATCH')).status).toBe(403);
+        expect((await request('a', `/specs/${saved.id}`, { content, expectedVersion: 1 }, 'PATCH')).status).toBe(200);
+        expect((await request('a', `/specs/${saved.id}`, { content, expectedVersion: 1 }, 'PATCH')).status).toBe(409);
+        expect((await request('a', '/collections/col-a/publish-catalog', {})).status).toBe(201);
+        expect((await request('b', '/catalog/col-a')).status).toBe(404);
+        expect((await request('viewer', '/catalog/col-a')).status).toBe(200);
+        expect((await request('viewer', '/catalog/col-a', undefined, 'DELETE')).status).toBe(403);
+        expect((await request('b', '/catalog/col-a', undefined, 'DELETE')).status).toBe(404);
+        expect((await request('a', '/catalog/col-a', undefined, 'DELETE')).status).toBe(200);
+    });
     it('denies anonymous, read-only and cross-tenant access to dashboard and execution data', async () => {
         for (const path of ['/runs/history?workspaceId=ws-a', '/monitors?workspaceId=ws-a']) {
             expect((await request('', path)).status).toBe(401);

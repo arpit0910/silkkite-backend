@@ -8,6 +8,12 @@ Standalone NestJS modular monolith API server for Postpecker (`/api/v1`).
 3. Run `docker compose up -d` for PostgreSQL/Redis/MinIO or run with local SQLite (`STORAGE_DRIVER=sqlite`).
 4. Build and run: `corepack pnpm install && corepack pnpm build && node dist/main.js` (or `Dockerfile`).
 
+## Local API companion
+
+Run `npm run agent:dev` on the computer hosting your development API (or `npm run build` followed by `npm run agent`). In SilkKite, select **Local Agent** and pair using the address and token printed in the terminal. The agent listens on `127.0.0.1:4318` by default and allows only explicitly configured origins and target hostnames.
+
+`LOCAL_AGENT_ALLOWED_ORIGINS` defaults to `https://silkkite.arogio.com,http://localhost:5173,http://127.0.0.1:5173`. Update an existing `.env` if it still contains only the production origin. `LOCAL_AGENT_ALLOWED_TARGETS` defaults to `localhost,127.0.0.1,::1`. Restart and pair again after configuration changes. For local HTTPS, trust the development certificate and use a matching hostname; the agent also honours the request’s **Verify TLS** setting. Browser Direct cannot override browser TLS checks.
+
 ## Access-control checks
 
 `POST /api/v1/collections/:id/security/access-control` requires TESTER access and an organisation-owned saved HTTP GET request. Send `requestId`, optional `environmentId`, `authorized: true`, and 2–6 `identities` with unique `name`, raw bearer `token` (empty for guest), and `expected: "allow" | "deny"`. At least one bearer identity must expect access and one identity must expect denial.
@@ -71,3 +77,11 @@ Migration 010 adds only `application_crash_reports` and its time index; existing
 New browser render errors, uncaught browser errors/rejections, and backend HTTP 5xx errors are recorded. Diagnostics retain only an error type, route template, code filenames/line locations, source, and server timestamp. Raw error messages, request/response bodies, credentials, and URL queries are excluded. Browser submissions are untrusted diagnostics, limited to 10 reports per minute per source IP and 10 per browser page load; delivery failure never interrupts the app. Up to 1,000 reports are retained for 30 days. Reports before this feature, source-mapped traces, process exits/OOM kills, and infrastructure logs are not collected. Expected API target failures are request history, not app crashes. No external telemetry service is used.
 
 Developer tooling, local-agent pairing, CI setup, monitors, backups/restore and admin authentication are documented in [OPERATIONS.md](./OPERATIONS.md).
+
+## Design review, diagnostics and Catalog persistence
+
+`POST /specs/:id/review` compares submitted `content` with the latest saved design after tenant checks. `PATCH /specs/:id` accepts optional `expectedVersion` and returns 409 on stale writes. `POST /specs/format` converts YAML/JSON syntax. Change review is an outline-level aid, not proof of full OpenAPI compatibility. Collection creation refuses invalid specifications and creates a fresh collection rather than updating an existing one.
+
+`POST /ai/generate` supports `mode: "debug"` with a bounded, allowlisted `diagnostics` object; URLs, error messages, bodies and headers are not part of that schema. Built-in rules diagnose common transport, local-agent, TLS, auth, rate-limit and assertion failures. Existing `AI_API_KEY`, `AI_BASE_URL` and `AI_MODEL` deployment configuration enables the model path. Upstream requests time out after 30 seconds, do not follow redirects, and disclose fallback to built-in rules if the provider fails. The public endpoint does not accept a provider base-URL override. Model output is advice; generated scripts remain subject to approval in the client.
+
+Schema migration 16 adds only `catalog_publications` and its organisation index. It preserves existing data and is applied transactionally by the normal startup migration runner. Older binaries can still read existing tables; rolling back the application does not require dropping this table, but older binaries continue to use their in-memory Catalog. Entries from an older process's in-memory Catalog must be republished. Publication listing joins live collections so deleted collections disappear and request counts stay current. `GET /catalog/:id` returns request structure and variable names/secret flags without values; `DELETE /catalog/:id` requires Editor access and tenant ownership.

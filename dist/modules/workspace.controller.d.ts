@@ -3,7 +3,6 @@ import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare class WorkspaceController {
     private readonly store;
     private readonly pullRequests;
-    private readonly catalogEntries;
     constructor(store: ControlPlaneStore);
     listWorkspaces(req: AuthedRequest): {
         items: {
@@ -2178,6 +2177,26 @@ export declare class WorkspaceController {
             publishedAt: string;
         }[];
     };
+    previewCatalog(req: AuthedRequest, id: string): {
+        requests: {
+            name: string;
+            method: string;
+            protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
+            bodyMode: "graphql" | "none" | "raw" | "urlencoded" | "multipart" | "binary";
+            authType: "none" | "inherit" | "basic" | "bearer" | "apikey" | "oauth2" | "awsv4" | "oauth1" | "digest" | "ntlm" | "hawk";
+        }[];
+        variables: {
+            key: string;
+            isSecret: boolean;
+        }[];
+        collectionId: string;
+        organisationId: string;
+        name: string;
+        description: string;
+        requestCount: number;
+        publishedBy: string;
+        publishedAt: string;
+    };
     publishToCatalog(req: AuthedRequest, id: string): {
         collectionId: string;
         organisationId: string;
@@ -2186,6 +2205,9 @@ export declare class WorkspaceController {
         requestCount: number;
         publishedBy: string;
         publishedAt: string;
+    };
+    unpublishCatalog(req: AuthedRequest, id: string): {
+        deleted: boolean;
     };
     syncExternalVault(req: AuthedRequest, workspaceId: string, rawBody: unknown): Promise<{
         provider: "hashicorp-kv2" | "aws-secrets-manager" | "azure-key-vault" | "gcp-secret-manager" | "custom-json";
@@ -2228,6 +2250,20 @@ export declare class WorkspaceController {
         deleted: boolean;
     };
     validateSpec(rawBody: unknown): import("../engines/enterprise-connectors/index.js").SpecValidationSummary;
+    formatSpec(rawBody: unknown): {
+        content: string;
+        format: "json" | "yaml";
+    };
+    reviewSpec(req: AuthedRequest, id: string, rawBody: unknown): {
+        comparable: boolean;
+        changes: {
+            endpoint: string;
+            kind: "added" | "removed" | "changed";
+            attention: boolean;
+            details: string[];
+        }[];
+        message: string;
+    };
     syncSpecToCollection(req: AuthedRequest, id: string): {
         collection: {
             id: string;

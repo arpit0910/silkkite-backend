@@ -113,11 +113,11 @@ export function validateAndOutlineOpenApi(rawContent) {
             if (!op || typeof op !== 'object')
                 continue;
             const opObj = op;
-            const paramsRaw = Array.isArray(opObj.parameters) ? opObj.parameters : [];
-            const parameters = paramsRaw
+            const paramsRaw = [...(Array.isArray(pathObj.parameters) ? pathObj.parameters : []), ...(Array.isArray(opObj.parameters) ? opObj.parameters : [])];
+            const resolvedParams = paramsRaw
                 .map((p) => (p && typeof p === 'object' && '$ref' in p ? resolveLocalRef(doc, String(p.$ref)) : p))
-                .filter((p) => Boolean(p && typeof p === 'object'))
-                .map((p) => ({
+                .filter((p) => Boolean(p && typeof p === 'object'));
+            const parameters = [...new Map(resolvedParams.map(p => [`${p.in}:${p.name}`, p])).values()].map((p) => ({
                 name: String(p.name ?? 'param'),
                 in: String(p.in ?? 'query'),
                 required: Boolean(p.required),

@@ -1,8 +1,10 @@
+import { reviewSpecChanges } from '../engines/enterprise-connectors/spec-review.js';
 import { getRequestChanges } from '../engines/import-export/change-impact.js';
 import {
   BadRequestException,
   Body,
   Controller,
+  ConflictException,
   Delete,
   Get,
   Inject,
@@ -30,7 +32,7 @@ import { z } from 'zod';
 import { RequireRole, type AuthedRequest } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
-import { importOpenApi3, lintCollectionGovernance } from '../engines/import-export/openapi.js';
+import { importOpenApi3, lintCollectionGovernance, parseOpenApiText } from '../engines/import-export/openapi.js';
 import {
   exportOpenApi3Collection,
   exportPostmanV21Collection,
@@ -67,18 +69,6 @@ export class WorkspaceController {
         modified: Array<{ name: string; method: string; urlTemplate: string }>;
         removed: Array<{ name: string; method: string; urlTemplate: string }>;
       };
-    }
-  >();
-  private readonly catalogEntries = new Map<
-    string,
-    {
-      collectionId: string;
-      organisationId: string;
-      name: string;
-      description: string;
-      requestCount: number;
-      publishedBy: string;
-      publishedAt: string;
     }
   >();
 
@@ -851,11 +841,15 @@ export class WorkspaceController {
 
   @Get('catalog')
   listCatalog(@Req() req: AuthedRequest) {
-    return {
-      items: [...this.catalogEntries.values()].filter(
-        (e) => e.organisationId === req.authUser.organisationId,
-      ),
-    };
+    return { items: this.store.sqlite.listCatalogEntries(req.authUser.organisationId) };
+  }
+
+  @Get('catalog/:id')
+  previewCatalog(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const entry = this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id);
+    const collection = entry && this.store.getCollectionForOrg(id, req.authUser.organisationId);
+    if (!entry || !collection) throw new NotFoundException({ code: 'CATALOG_NOT_FOUND', message: 'Published API not found' });
+    return { ...entry, requests: this.store.sqlite.listRequests(id).map(item => ({ name: item.name, method: item.method, protocol: item.protocol, bodyMode: item.body.mode, authType: item.auth.type })), variables: collection.variables.map(item => ({ key: item.key, isSecret: item.isSecret })) };
   }
 
   @Post('collections/:id/publish-catalog')
@@ -863,18 +857,15 @@ export class WorkspaceController {
   publishToCatalog(@Req() req: AuthedRequest, @Param('id') id: string) {
     const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
     if (!col) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-    const reqs = this.store.sqlite.listRequests(col.id);
-    const entry = {
-      collectionId: col.id,
-      organisationId: req.authUser.organisationId,
-      name: col.name,
-      description: col.description,
-      requestCount: reqs.length,
-      publishedBy: req.authUser.email,
-      publishedAt: new Date().toISOString(),
-    };
-    this.catalogEntries.set(col.id, entry);
-    return entry;
+    this.store.sqlite.publishCatalogEntry(id, req.authUser.organisationId, req.authUser.email);
+    return this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id)!;
+  }
+
+  @Delete('catalog/:id')
+  @RequireRole('EDITOR')
+  unpublishCatalog(@Req() req: AuthedRequest, @Param('id') id: string) {
+    if (!this.store.getCollectionForOrg(id, req.authUser.organisationId)) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    return { deleted: this.store.sqlite.unpublishCatalogEntry(id, req.authUser.organisationId) };
   }
 
   @Post('workspaces/:id/vault/sync')
@@ -1102,8 +1093,10 @@ export class WorkspaceController {
         name: z.string().min(1).max(200).optional(),
         format: z.enum(['yaml', 'json']).optional(),
         content: z.string().min(1).optional(),
+        expectedVersion: z.number().int().positive().optional(),
       })
       .parse(rawBody);
+    if (body.expectedVersion !== undefined && body.expectedVersion !== existing.version) throw new ConflictException({ code: 'SPEC_VERSION_CONFLICT', message: 'This specification changed on the server. Reopen the saved design and review your changes before saving again.' });
     return this.store.sqlite.upsertApiSpec({
       ...existing,
       name: body.name ?? existing.name,
@@ -1131,6 +1124,23 @@ export class WorkspaceController {
     return validateAndOutlineOpenApi(body.content);
   }
 
+  @Post('specs/format')
+  formatSpec(@Body() rawBody: unknown) {
+    const body = z.object({ content: z.string().max(2_000_000), format: z.enum(['yaml', 'json']) }).parse(rawBody);
+    try {
+      const doc = parseOpenApiText(body.content);
+      return { content: body.format === 'json' ? JSON.stringify(doc, null, 2) : YAML.stringify(doc), format: body.format };
+    } catch { throw new BadRequestException({ code: 'INVALID_SPEC', message: 'Fix YAML or JSON syntax before converting the specification.' }); }
+  }
+
+  @Post('specs/:id/review')
+  reviewSpec(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
+    const spec = this.store.sqlite.getApiSpec(id);
+    if (!spec || !this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId)) throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+    const body = z.object({ content: z.string().max(2_000_000) }).parse(rawBody);
+    return reviewSpecChanges(spec.content, body.content);
+  }
+
   @Post('specs/:id/sync-collection')
   @RequireRole('EDITOR')
   syncSpecToCollection(@Req() req: AuthedRequest, @Param('id') id: string) {
@@ -1138,6 +1148,8 @@ export class WorkspaceController {
     if (!spec) throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
     const ws = this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+    const validation = validateAndOutlineOpenApi(spec.content);
+    if (!validation.valid) throw new BadRequestException({ code: 'INVALID_SPEC', message: 'Fix specification validation errors before creating a collection.' });
     const imported = importOpenApi3(spec.content, ws.id);
     const col = imported.collection;
     if (!col) throw new BadRequestException({ code: 'EMPTY_SPEC', message: 'Spec produced no collection' });

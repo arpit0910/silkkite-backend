@@ -1,3 +1,4 @@
+import { AiDiagnosticsSchema } from '../engines/p9-enterprise/ai-diagnostics.js';
 import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from '../engines/collection-runner/distributed.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { MonitorService } from '../services/monitor.service.js';
@@ -1714,10 +1715,10 @@ export class ExecutionAndSyncController {
   async aiGenerate(@Body() rawBody: unknown) {
     const body = z
       .object({
-        mode: z.enum(['request', 'tests', 'openapi']).default('request'),
-        prompt: z.string().min(1),
+        mode: z.enum(['request', 'tests', 'openapi', 'debug']).default('request'),
+        prompt: z.string().min(1).max(20_000),
+        diagnostics: AiDiagnosticsSchema.optional(),
         apiKey: z.string().optional(),
-        baseUrl: z.string().optional(),
         model: z.string().optional(),
       })
       .parse(rawBody);

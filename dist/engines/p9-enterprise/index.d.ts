@@ -1,3 +1,4 @@
+import { type AiDiagnostics } from './ai-diagnostics.js';
 import http from 'node:http';
 import type { Collection, RequestDefinition } from '../../contracts/index.js';
 export interface CapturedExchange {
@@ -55,14 +56,16 @@ export declare function generateStaticDocsHtml(params: {
     };
 }): string;
 export declare function generateAiArtifact(params: {
-    mode: 'request' | 'tests' | 'openapi';
+    mode: 'request' | 'tests' | 'openapi' | 'debug';
     prompt: string;
     apiKey?: string;
     baseUrl?: string;
     model?: string;
+    diagnostics?: AiDiagnostics;
 }): Promise<{
-    mode: 'request' | 'tests' | 'openapi';
+    mode: 'request' | 'tests' | 'openapi' | 'debug';
     provider: 'openai-compatible' | 'builtin';
+    warning?: string;
     output: string;
     requestDraft?: {
         name: string;

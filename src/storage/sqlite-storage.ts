@@ -436,6 +436,7 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
   },
   { version: 14, name: '014_email_delivery_health', sql: `CREATE TABLE email_delivery_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, delivered INTEGER NOT NULL, created_at TEXT NOT NULL);` },
   { version: 15, name: '015_persistent_docs_domains', sql: `CREATE TABLE docs_domains (host TEXT PRIMARY KEY, collection_id TEXT NOT NULL, token TEXT NOT NULL);` },
+  { version: 16, name: '016_persistent_catalog', sql: `CREATE TABLE IF NOT EXISTS catalog_publications (collection_id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL, published_by TEXT NOT NULL, published_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_catalog_org ON catalog_publications(organisation_id);` },
 ];
 
 export class ConflictError extends Error {
@@ -1928,6 +1929,22 @@ export class SqliteStorage {
       createdAt: row.created_at,
       config: row.config_json ? (JSON.parse(row.config_json) as Record<string, unknown>) : undefined,
     };
+  }
+
+  publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string) {
+    this.db.prepare(`INSERT INTO catalog_publications (collection_id, organisation_id, published_by, published_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(collection_id) DO UPDATE SET published_by = excluded.published_by, published_at = excluded.published_at WHERE catalog_publications.organisation_id = excluded.organisation_id`).run(collectionId, organisationId, publishedBy, new Date().toISOString());
+  }
+
+  listCatalogEntries(organisationId: string) {
+    return this.db.prepare(`SELECT c.id AS collectionId, p.organisation_id AS organisationId, c.name, c.description,
+      (SELECT COUNT(*) FROM requests r WHERE r.collection_id = c.id) AS requestCount, p.published_by AS publishedBy, p.published_at AS publishedAt
+      FROM catalog_publications p JOIN collections c ON c.id = p.collection_id JOIN workspaces w ON w.id = c.workspace_id
+      WHERE p.organisation_id = ? AND w.organisation_id = ? ORDER BY p.published_at DESC`).all(organisationId, organisationId) as Array<{ collectionId: string; organisationId: string; name: string; description: string; requestCount: number; publishedBy: string; publishedAt: string }>;
+  }
+
+  unpublishCatalogEntry(collectionId: string, organisationId: string) {
+    return this.db.prepare('DELETE FROM catalog_publications WHERE collection_id = ? AND organisation_id = ?').run(collectionId, organisationId).changes > 0;
   }
 
   // --- P8-01: OpenAPI Specs ---

@@ -10,15 +10,16 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { reviewSpecChanges } from '../engines/enterprise-connectors/spec-review.js';
 import { getRequestChanges } from '../engines/import-export/change-impact.js';
-import { BadRequestException, Body, Controller, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ConflictException, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
 import YAML from 'yaml';
 import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
 import { z } from 'zod';
 import { RequireRole } from '../auth/auth.guard.js';
 import { newId } from '../auth/session.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
-import { importOpenApi3, lintCollectionGovernance } from '../engines/import-export/openapi.js';
+import { importOpenApi3, lintCollectionGovernance, parseOpenApiText } from '../engines/import-export/openapi.js';
 import { exportOpenApi3Collection, exportPostmanV21Collection, importPostmanCollection, } from '../engines/import-export/index.js';
 import { generateCollectionSdk } from '../engines/sdk-generator/index.js';
 import { buildAwsSigV4Headers, computeSimpleLineDiff, parseGitRepoCoordinates, validateAndOutlineOpenApi, } from '../engines/enterprise-connectors/index.js';
@@ -29,7 +30,6 @@ const CreateWorkspaceBody = z.object({
 let WorkspaceController = class WorkspaceController {
     store;
     pullRequests = new Map();
-    catalogEntries = new Map();
     constructor(store) {
         this.store = store;
     }
@@ -715,26 +715,26 @@ let WorkspaceController = class WorkspaceController {
         return pr;
     }
     listCatalog(req) {
-        return {
-            items: [...this.catalogEntries.values()].filter((e) => e.organisationId === req.authUser.organisationId),
-        };
+        return { items: this.store.sqlite.listCatalogEntries(req.authUser.organisationId) };
+    }
+    previewCatalog(req, id) {
+        const entry = this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id);
+        const collection = entry && this.store.getCollectionForOrg(id, req.authUser.organisationId);
+        if (!entry || !collection)
+            throw new NotFoundException({ code: 'CATALOG_NOT_FOUND', message: 'Published API not found' });
+        return { ...entry, requests: this.store.sqlite.listRequests(id).map(item => ({ name: item.name, method: item.method, protocol: item.protocol, bodyMode: item.body.mode, authType: item.auth.type })), variables: collection.variables.map(item => ({ key: item.key, isSecret: item.isSecret })) };
     }
     publishToCatalog(req, id) {
         const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
         if (!col)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-        const reqs = this.store.sqlite.listRequests(col.id);
-        const entry = {
-            collectionId: col.id,
-            organisationId: req.authUser.organisationId,
-            name: col.name,
-            description: col.description,
-            requestCount: reqs.length,
-            publishedBy: req.authUser.email,
-            publishedAt: new Date().toISOString(),
-        };
-        this.catalogEntries.set(col.id, entry);
-        return entry;
+        this.store.sqlite.publishCatalogEntry(id, req.authUser.organisationId, req.authUser.email);
+        return this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id);
+    }
+    unpublishCatalog(req, id) {
+        if (!this.store.getCollectionForOrg(id, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        return { deleted: this.store.sqlite.unpublishCatalogEntry(id, req.authUser.organisationId) };
     }
     async syncExternalVault(req, workspaceId, rawBody) {
         const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
@@ -955,8 +955,11 @@ let WorkspaceController = class WorkspaceController {
             name: z.string().min(1).max(200).optional(),
             format: z.enum(['yaml', 'json']).optional(),
             content: z.string().min(1).optional(),
+            expectedVersion: z.number().int().positive().optional(),
         })
             .parse(rawBody);
+        if (body.expectedVersion !== undefined && body.expectedVersion !== existing.version)
+            throw new ConflictException({ code: 'SPEC_VERSION_CONFLICT', message: 'This specification changed on the server. Reopen the saved design and review your changes before saving again.' });
         return this.store.sqlite.upsertApiSpec({
             ...existing,
             name: body.name ?? existing.name,
@@ -980,6 +983,23 @@ let WorkspaceController = class WorkspaceController {
         const body = z.object({ content: z.string() }).parse(rawBody);
         return validateAndOutlineOpenApi(body.content);
     }
+    formatSpec(rawBody) {
+        const body = z.object({ content: z.string().max(2_000_000), format: z.enum(['yaml', 'json']) }).parse(rawBody);
+        try {
+            const doc = parseOpenApiText(body.content);
+            return { content: body.format === 'json' ? JSON.stringify(doc, null, 2) : YAML.stringify(doc), format: body.format };
+        }
+        catch {
+            throw new BadRequestException({ code: 'INVALID_SPEC', message: 'Fix YAML or JSON syntax before converting the specification.' });
+        }
+    }
+    reviewSpec(req, id, rawBody) {
+        const spec = this.store.sqlite.getApiSpec(id);
+        if (!spec || !this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const body = z.object({ content: z.string().max(2_000_000) }).parse(rawBody);
+        return reviewSpecChanges(spec.content, body.content);
+    }
     syncSpecToCollection(req, id) {
         const spec = this.store.sqlite.getApiSpec(id);
         if (!spec)
@@ -987,6 +1007,9 @@ let WorkspaceController = class WorkspaceController {
         const ws = this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId);
         if (!ws)
             throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const validation = validateAndOutlineOpenApi(spec.content);
+        if (!validation.valid)
+            throw new BadRequestException({ code: 'INVALID_SPEC', message: 'Fix specification validation errors before creating a collection.' });
         const imported = importOpenApi3(spec.content, ws.id);
         const col = imported.collection;
         if (!col)
@@ -1850,6 +1873,14 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "listCatalog", null);
 __decorate([
+    Get('catalog/:id'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "previewCatalog", null);
+__decorate([
     Post('collections/:id/publish-catalog'),
     RequireRole('EDITOR'),
     __param(0, Req()),
@@ -1858,6 +1889,15 @@ __decorate([
     __metadata("design:paramtypes", [Object, String]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "publishToCatalog", null);
+__decorate([
+    Delete('catalog/:id'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "unpublishCatalog", null);
 __decorate([
     Post('workspaces/:id/vault/sync'),
     RequireRole('EDITOR'),
@@ -1911,6 +1951,22 @@ __decorate([
     __metadata("design:paramtypes", [Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "validateSpec", null);
+__decorate([
+    Post('specs/format'),
+    __param(0, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "formatSpec", null);
+__decorate([
+    Post('specs/:id/review'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "reviewSpec", null);
 __decorate([
     Post('specs/:id/sync-collection'),
     RequireRole('EDITOR'),

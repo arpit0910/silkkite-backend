@@ -1,0 +1,40 @@
+import { z } from 'zod';
+export declare const AiDiagnosticsSchema: z.ZodObject<{
+    method: z.ZodString;
+    executionMode: z.ZodEnum<["backend-runner", "browser-direct", "local-agent", "remote-runner", "cli"]>;
+    statusCode: z.ZodNullable<z.ZodNumber>;
+    errorCode: z.ZodOptional<z.ZodString>;
+    errorCategory: z.ZodOptional<z.ZodString>;
+    localTarget: z.ZodBoolean;
+    hasAuth: z.ZodBoolean;
+    verifyTls: z.ZodBoolean;
+    timeoutMs: z.ZodNumber;
+    totalMs: z.ZodNumber;
+    failedAssertions: z.ZodNumber;
+}, "strip", z.ZodTypeAny, {
+    timeoutMs: number;
+    verifyTls: boolean;
+    method: string;
+    statusCode: number | null;
+    totalMs: number;
+    executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+    localTarget: boolean;
+    hasAuth: boolean;
+    failedAssertions: number;
+    errorCode?: string | undefined;
+    errorCategory?: string | undefined;
+}, {
+    timeoutMs: number;
+    verifyTls: boolean;
+    method: string;
+    statusCode: number | null;
+    totalMs: number;
+    executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+    localTarget: boolean;
+    hasAuth: boolean;
+    failedAssertions: number;
+    errorCode?: string | undefined;
+    errorCategory?: string | undefined;
+}>;
+export type AiDiagnostics = z.infer<typeof AiDiagnosticsSchema>;
+export declare function diagnoseRequest(context?: AiDiagnostics): string;

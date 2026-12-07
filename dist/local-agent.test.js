@@ -1,3 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer as createHttpsServer } from 'node:https';
 import { createServer } from 'node:http';
 import { afterEach, expect, it } from 'vitest';
 import { createLocalAgentServer } from './engines/local-agent/server.js';
@@ -25,5 +30,25 @@ it('requires exact origin and token, executes locally, and blocks redirect escap
     };
     expect(await execute('/echo')).toMatchObject({ status: 'completed' });
     expect(await execute('/redirect')).toMatchObject({ status: 'failed', error: { code: 'LOCAL_AGENT_TARGET_BLOCKED' } });
+});
+it('runs a loopback HTTPS API and reports untrusted certificates as TLS errors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'silkkite-local-https-'));
+    try {
+        execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'), '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'], { stdio: 'ignore' });
+        const target = (await listen(createHttpsServer({ key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')) }, (_req, res) => res.end('local HTTPS works')))).replace('http:', 'https:');
+        const token = 'b'.repeat(43), origin = 'http://localhost:5173';
+        const agent = await listen(createLocalAgentServer({ token, origins: [origin], targets: ['127.0.0.1'] }));
+        const execute = async (verifyTls) => {
+            const request = RequestDefinitionSchema.parse({ id: 'tls', workspaceId: 'ws', collectionId: 'col', name: 'Local HTTPS', urlTemplate: target, settings: { verifyTls } });
+            const response = await fetch(agent + '/execute', { method: 'POST', headers: { Origin: origin, 'X-SilkKite-Agent-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ request, executionMode: 'local-agent', environmentVariables: [], collectionVariables: [], globalVariables: [], iterationData: {} }) });
+            expect(response.status).toBe(200);
+            return response.json();
+        };
+        expect(await execute(true)).toMatchObject({ status: 'failed', error: { category: 'tls' } });
+        expect(await execute(false)).toMatchObject({ status: 'completed', statusCode: 200, bodyText: 'local HTTPS works' });
+    }
+    finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 //# sourceMappingURL=local-agent.test.js.map
