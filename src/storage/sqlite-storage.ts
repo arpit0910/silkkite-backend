@@ -435,6 +435,7 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
     `,
   },
   { version: 14, name: '014_email_delivery_health', sql: `CREATE TABLE email_delivery_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, delivered INTEGER NOT NULL, created_at TEXT NOT NULL);` },
+  { version: 15, name: '015_persistent_docs_domains', sql: `CREATE TABLE docs_domains (host TEXT PRIMARY KEY, collection_id TEXT NOT NULL, token TEXT NOT NULL);` },
 ];
 
 export class ConflictError extends Error {
@@ -504,6 +505,12 @@ export class SqliteStorage {
         throw err;
       }
     }
+  }
+
+  transaction<T>(operation: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const value = operation(); this.db.exec('COMMIT'); return value; }
+    catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   close(): void {
@@ -2325,6 +2332,15 @@ export class SqliteStorage {
         node.createdAt,
       );
     return node;
+  }
+
+  saveDocsDomain(host: string, collectionId: string, token: string): boolean {
+    return this.db.prepare(`INSERT INTO docs_domains (host, collection_id, token) VALUES (?, ?, ?)
+      ON CONFLICT(host) DO UPDATE SET token = excluded.token WHERE docs_domains.collection_id = excluded.collection_id`).run(host, collectionId, token).changes > 0;
+  }
+
+  findDocsDomain(host: string): string | undefined {
+    return (this.db.prepare('SELECT token FROM docs_domains WHERE host = ?').get(host) as { token: string } | undefined)?.token;
   }
 
   deleteRunnerNode(id: string): boolean {

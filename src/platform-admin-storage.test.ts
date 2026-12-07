@@ -14,7 +14,7 @@ describe('platform report migration and retention', () => {
       initial.createUser({ id: 'preserved', email: 'preserved@example.com', displayName: 'Preserved', passwordHash: 'unchanged-hash', createdAt: new Date().toISOString() });
       initial.close();
       const old = new DatabaseSync(path);
-      old.exec(`DROP TABLE application_crash_reports; DROP TABLE email_delivery_events; DROP TABLE platform_audit; DROP INDEX idx_monitors_due;
+      old.exec(`DROP TABLE docs_domains; DROP TABLE application_crash_reports; DROP TABLE email_delivery_events; DROP TABLE platform_audit; DROP INDEX idx_monitors_due;
         ALTER TABLE monitors DROP COLUMN next_run_at; ALTER TABLE monitors DROP COLUMN lease_until; ALTER TABLE monitors DROP COLUMN lease_owner;
         ALTER TABLE monitors DROP COLUMN alert_webhook_url; ALTER TABLE monitors DROP COLUMN last_alert_status;
         ALTER TABLE users DROP COLUMN platform_admin_seeded_at; ALTER TABLE users DROP COLUMN mfa_secret; ALTER TABLE users DROP COLUMN mfa_pending_secret;

@@ -217,6 +217,7 @@ export async function runCollection(params: {
 export type LoadTestProfile = 'steady' | 'burst-spam' | 'spike' | 'ramp-up';
 
 export interface LoadTestSummary {
+  latencySamplesMs?: number[];
   runId: string;
   profile: LoadTestProfile;
   virtualUsers: number;
@@ -265,6 +266,7 @@ export async function runLoadTest(params: {
   thinkTimeMs?: number;
   maxRequests?: number;
   maxP95Ms?: number;
+  includeLatencySamples?: boolean;
   minPassRate?: number;
   signal?: AbortSignal;
   allowUrlHost?: (url: URL) => Promise<void> | void;
@@ -368,6 +370,7 @@ export async function runLoadTest(params: {
     durationMs,
     rps: Number(((totalRequests / durationMs) * 1000).toFixed(2)),
     latencyMs,
+    ...(params.includeLatencySamples ? { latencySamplesMs: latencies } : {}),
     slaPassed: slaFailures.length === 0,
     slaFailures,
   };

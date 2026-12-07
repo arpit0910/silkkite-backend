@@ -1,3 +1,4 @@
+import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from '../engines/collection-runner/distributed.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { MonitorService } from '../services/monitor.service.js';
 import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
@@ -332,6 +333,7 @@ export class ExecutionAndSyncController {
         maxP95Ms: z.number().positive().optional(),
         minPassRate: z.number().min(0).max(100).optional(),
         distributed: z.boolean().default(false),
+        includeLatencySamples: z.boolean().default(false),
         runnerIds: z.array(z.string()).default([]),
       })
       .parse(rawBody);
@@ -354,128 +356,54 @@ export class ExecutionAndSyncController {
         });
       }
 
-      const allRunners = this.store.sqlite.listRunnerNodes(ws.id).filter((r) => r.status === 'online');
+      const allRunners = this.store.sqlite.listRunnerNodes(ws.id).filter(r => r.status === 'online' && (!/^https?:/.test(r.endpointUrl) || Date.now() - Date.parse(r.lastHeartbeatAt) < 120_000));
       const selectedRunners =
         input.runnerIds.length > 0
           ? allRunners.filter((r) => input.runnerIds.includes(r.id))
           : allRunners;
 
-      if (input.distributed && selectedRunners.length > 0) {
-        const perRunnerVUs = Math.max(1, Math.ceil(input.virtualUsers / selectedRunners.length));
-        const nodeMetrics: Array<{
-          runnerId: string;
-          runnerName: string;
-          region: string;
-          virtualUsers: number;
-          totalRequests: number;
-          passedRequests: number;
-          failedRequests: number;
-          avgMs: number;
-          p95Ms: number;
-        }> = [];
-
-        let totalRequests = 0;
-        let passedRequests = 0;
-        let failedRequests = 0;
-        let rateLimitedCount = 0;
-        const statusBreakdown: Record<string, number> = {};
-        let weightedDuration = 0;
-        let maxP95 = 0;
-
-        let remainingVUs = input.virtualUsers;
-        for (const runner of selectedRunners) {
-          if (remainingVUs <= 0) break;
-          const vus = Math.min(remainingVUs, perRunnerVUs, 50);
-          remainingVUs -= vus;
-          let res: Awaited<ReturnType<typeof runLoadTest>>;
-          if (runner.endpointUrl.startsWith('http://') || runner.endpointUrl.startsWith('https://')) {
-            const workerEndpoint = `${runner.endpointUrl.replace(/\/+$/, '')}/api/v1/collections/${encodeURIComponent(collectionId)}/load-test`;
-            const remoteResp = await fetch(workerEndpoint, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}),
-              },
-              body: JSON.stringify({
-                virtualUsers: vus,
-                iterationsPerVu: input.iterationsPerVu,
-                profile: input.profile,
-                thinkTimeMs: input.thinkTimeMs,
-                maxRequests: input.maxRequests,
-                environmentVariables: input.environmentVariables,
-                maxP95Ms: input.maxP95Ms,
-                minPassRate: input.minPassRate,
-                distributed: false,
-              }),
-              signal: controller.signal,
-            });
-            if (!remoteResp.ok) {
-              throw new BadRequestException({
-                code: 'REMOTE_RUNNER_FAILED',
-                message: `Remote worker ${runner.name} (${runner.endpointUrl}) returned HTTP ${remoteResp.status}`,
+      if (input.distributed) {
+        let allocations: ReturnType<typeof allocateLoadWorkers<typeof selectedRunners[number]>>;
+        try { allocations = allocateLoadWorkers(selectedRunners, input.virtualUsers); }
+        catch (error) { throw new BadRequestException({ code: 'INSUFFICIENT_RUNNER_CAPACITY', message: (error as Error).message }); }
+        const started = performance.now();
+        const budget = input.maxRequests ?? 5000;
+        if (budget < allocations.length) throw new BadRequestException({ code: 'INVALID_REQUEST_BUDGET', message: 'Max requests must allow at least one request per selected worker.' });
+        let remainingBudget = budget;
+        const jobs = allocations.map((allocation, index) => {
+          const maxRequests = Math.floor(remainingBudget / (allocations.length - index)); remainingBudget -= maxRequests;
+          return { ...allocation, maxRequests };
+        });
+        try {
+          for (const { worker } of jobs) if (/^https?:\/\//.test(worker.endpointUrl)) {
+            const endpoint = new URL(worker.endpointUrl);
+            const allowed = (process.env.REMOTE_RUNNER_ALLOWED_ORIGINS || '').split(',').map(value => value.trim());
+            if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !allowed.includes(endpoint.origin)) throw new BadRequestException({ code: 'UNTRUSTED_RUNNER_ORIGIN', message: 'An operator must add this worker origin to REMOTE_RUNNER_ALLOWED_ORIGINS before platform credentials can be sent to it.' });
+            await validateExecutionTarget(endpoint);
+          }
+          const results = await Promise.all(jobs.map(async ({ worker, virtualUsers, maxRequests }) => {
+            let result: Awaited<ReturnType<typeof runLoadTest>>;
+            if (/^https?:\/\//.test(worker.endpointUrl)) {
+              const remote = await fetch(`${worker.endpointUrl.replace(/\/+$/, '')}/api/v1/collections/${encodeURIComponent(collectionId)}/load-test`, {
+                method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]),
+                headers: { 'Content-Type': 'application/json', ...(req.headers.authorization ? { Authorization: req.headers.authorization } : {}) },
+                body: JSON.stringify({ virtualUsers, iterationsPerVu: input.iterationsPerVu, profile: input.profile, thinkTimeMs: input.thinkTimeMs, maxRequests, environmentVariables: input.environmentVariables, distributed: false, includeLatencySamples: true }),
               });
+              if (!remote.ok) throw new BadRequestException({ code: 'REMOTE_RUNNER_FAILED', message: `Worker ${worker.name} returned HTTP ${remote.status}.` });
+              result = await remote.json() as typeof result;
+            } else {
+              result = await runLoadTest({ runId: newId('lrun'), requests, scopes: { environment: input.environmentVariables, collection: col.variables }, workspaceAuth: ws.defaultAuth, collectionAuth: col.auth, virtualUsers, iterationsPerVu: input.iterationsPerVu, profile: input.profile, thinkTimeMs: input.thinkTimeMs, maxRequests, signal: controller.signal, allowUrlHost: validateExecutionTarget, includeLatencySamples: true });
             }
-            res = (await remoteResp.json()) as Awaited<ReturnType<typeof runLoadTest>>;
-          } else {
-            res = await runLoadTest({
-              runId: newId('lrun'),
-              requests,
-              scopes: { environment: input.environmentVariables, collection: col.variables },
-              workspaceAuth: ws.defaultAuth,
-              collectionAuth: col.auth,
-              virtualUsers: vus,
-              iterationsPerVu: input.iterationsPerVu,
-              profile: input.profile,
-              thinkTimeMs: input.thinkTimeMs,
-              maxRequests: input.maxRequests,
-              maxP95Ms: input.maxP95Ms,
-              minPassRate: input.minPassRate,
-              signal: controller.signal,
-              allowUrlHost: validateExecutionTarget,
-            });
-          }
-          totalRequests += res.totalRequests;
-          passedRequests += res.passedRequests;
-          failedRequests += res.failedRequests;
-          rateLimitedCount += res.rateLimitedCount ?? 0;
-          for (const [code, count] of Object.entries(res.statusBreakdown ?? {})) {
-            statusBreakdown[code] = (statusBreakdown[code] ?? 0) + count;
-          }
-          weightedDuration += res.latencyMs.avg * res.totalRequests;
-          maxP95 = Math.max(maxP95, res.latencyMs.p95);
-          nodeMetrics.push({
-            runnerId: runner.id,
-            runnerName: runner.name,
-            region: runner.region,
-            virtualUsers: vus,
-            totalRequests: res.totalRequests,
-            passedRequests: res.passedRequests,
-            failedRequests: res.failedRequests,
-            avgMs: res.latencyMs.avg,
-            p95Ms: res.latencyMs.p95,
-          });
+            try { result = validateWorkerResult(result, virtualUsers, maxRequests); } catch { throw new BadRequestException({ code: 'INVALID_WORKER_RESULT', message: 'A worker returned incomplete results or exceeded its allocated capacity. Upgrade the worker and try again.' }); }
+            return { worker, result };
+          }));
+          const aggregate = aggregateLoadResults(results.map(item => item.result), Math.max(1, Math.round(performance.now() - started)), input.maxP95Ms, input.minPassRate);
+          return { runId: newId('dlrun'), distributed: true, profile: input.profile, virtualUsers: jobs.reduce((sum, job) => sum + job.virtualUsers, 0), ...aggregate, nodeMetrics: results.map(({ worker, result }) => ({ runnerId: worker.id, runnerName: worker.name, region: worker.region, virtualUsers: result.virtualUsers, totalRequests: result.totalRequests, passedRequests: result.passedRequests, failedRequests: result.failedRequests, avgMs: result.latencyMs.avg, p95Ms: result.latencyMs.p95 })) };
+        } catch (error) {
+          controller.abort();
+          if (error instanceof BadRequestException) throw error;
+          throw new BadRequestException({ code: 'DISTRIBUTED_RUN_FAILED', message: 'A worker could not complete this run. Check worker connectivity, execution policy, timeout and version compatibility before trying again.' });
         }
-
-        const passRate = totalRequests > 0 ? Math.round((passedRequests / totalRequests) * 100) : 100;
-        const avgMs = totalRequests > 0 ? Math.round(weightedDuration / totalRequests) : 0;
-        return {
-          runId: newId('dlrun'),
-          distributed: true,
-          profile: input.profile,
-          virtualUsers: input.virtualUsers,
-          totalRequests,
-          passedRequests,
-          failedRequests,
-          rateLimitedCount,
-          statusBreakdown,
-          passRate,
-          avgMs,
-          p95Ms: maxP95,
-          slaPassed:
-            (input.maxP95Ms === undefined || maxP95 <= input.maxP95Ms) &&
-            (input.minPassRate === undefined || passRate >= input.minPassRate),
-          nodeMetrics,
-        };
       }
 
       return await runLoadTest({
@@ -484,7 +412,8 @@ export class ExecutionAndSyncController {
         scopes: { environment: input.environmentVariables, collection: col.variables },
         workspaceAuth: ws.defaultAuth,
         collectionAuth: col.auth,
-        virtualUsers: Math.min(input.virtualUsers, 50),
+        virtualUsers: input.virtualUsers,
+        includeLatencySamples: input.includeLatencySamples,
         iterationsPerVu: input.iterationsPerVu,
         profile: input.profile,
         thinkTimeMs: input.thinkTimeMs,
@@ -1441,6 +1370,10 @@ export class ExecutionAndSyncController {
       .parse(rawBody ?? {});
 
     const token = body.token?.trim() || `pp_share_${randomBytes(12).toString('hex')}`;
+    const existingShare = this.store.sqlite.findShareLink(token);
+    if (existingShare && (existingShare.collectionId !== col.id || existingShare.workspaceId !== col.workspaceId)) throw new BadRequestException({ code: 'SHARE_TOKEN_IN_USE', message: 'This share token belongs to another collection.' });
+    const linkedIds = [...(body.hubCollectionIds ?? []), ...(body.versions ?? []).map(item => item.collectionId)];
+    if (linkedIds.some(id => this.store.sqlite.getCollection(id)?.workspaceId !== col.workspaceId)) throw new BadRequestException({ code: 'INVALID_HUB_COLLECTION', message: 'Every docs version and hub collection must belong to this workspace.' });
     const config = {
       branding: body.branding ?? {},
       versions:
@@ -1488,12 +1421,12 @@ export class ExecutionAndSyncController {
       (version ? versions.find((v) => v.version === version) : undefined) ?? versions[0]!;
     const targetColId = activeVersionEntry?.collectionId ?? link.collectionId;
     const col = this.store.sqlite.getCollection(targetColId);
-    if (!col) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    if (!col || col.workspaceId !== link.workspaceId) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const requests = this.store.sqlite.listRequests(col.id);
 
     const hubCollections = (cfg.hubCollectionIds ?? [col.id])
       .map((cid) => this.store.sqlite.getCollection(cid))
-      .filter((c): c is NonNullable<typeof c> => Boolean(c))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c && c.workspaceId === link.workspaceId))
       .map((c) => ({
         id: c.id,
         name: c.name,
@@ -1518,7 +1451,7 @@ export class ExecutionAndSyncController {
     const wsId = workspaceId ?? 'ws-default';
     const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-    return { items: this.store.sqlite.listRunnerNodes(ws.id) };
+    return { items: this.store.sqlite.listRunnerNodes(ws.id).map(node => ({ ...node, status: /^https?:/.test(node.endpointUrl) && Date.now() - Date.parse(node.lastHeartbeatAt) >= 120_000 ? 'offline' : node.status })) };
   }
 
   @Post('runners/register')
@@ -1535,6 +1468,11 @@ export class ExecutionAndSyncController {
       .parse(rawBody);
     const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    if (body.endpointUrl !== 'local://worker') {
+      let endpoint: URL;
+      try { endpoint = new URL(body.endpointUrl); } catch { throw new BadRequestException({ code: 'INVALID_RUNNER_URL', message: 'Use local://worker or an absolute HTTP(S) worker URL.' }); }
+      if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new BadRequestException({ code: 'INVALID_RUNNER_URL', message: 'Use an HTTP(S) worker URL without credentials, query or fragment.' });
+    }
     const now = new Date().toISOString();
     return this.store.sqlite.upsertRunnerNode({
       id: newId('runner'),
@@ -1543,7 +1481,7 @@ export class ExecutionAndSyncController {
       region: body.region,
       endpointUrl: body.endpointUrl,
       status: 'online',
-      maxVUs: body.maxVUs,
+      maxVUs: Math.min(50, body.maxVUs),
       lastHeartbeatAt: now,
       capabilities: { loadTest: true, monitor: true },
       createdAt: now,
@@ -1553,7 +1491,9 @@ export class ExecutionAndSyncController {
   @Post('runners/:id/heartbeat')
   heartbeatRunner(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId?: string) {
     const wsId = workspaceId ?? 'ws-default';
-    const nodes = this.store.sqlite.listRunnerNodes(wsId);
+    const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
+    if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    const nodes = this.store.sqlite.listRunnerNodes(ws.id);
     const node = nodes.find((n) => n.id === id);
     if (!node) throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Runner node not found' });
     return this.store.sqlite.upsertRunnerNode({
@@ -1569,6 +1509,7 @@ export class ExecutionAndSyncController {
     const wsId = workspaceId ?? 'ws-default';
     const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    if (!this.store.sqlite.listRunnerNodes(ws.id).some(node => node.id === id)) throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Runner node not found' });
     return { deleted: this.store.sqlite.deleteRunnerNode(id) };
   }
 
@@ -1608,22 +1549,14 @@ export class ExecutionAndSyncController {
       .parse(rawBody ?? {});
     const ws = this.store.getWorkspaceForOrg(body.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-    const tunnel = {
-      id: newId('tun'),
-      workspaceId: ws.id,
-      name: body.name,
-      localTarget: body.localTarget,
-      token: `sk_tun_${randomBytes(12).toString('hex')}`,
-      status: 'connected' as const,
-      lastHeartbeatAt: new Date().toISOString(),
-    };
-    this.activeTunnels.set(tunnel.id, tunnel);
-    return tunnel;
+    throw new BadRequestException({ code: 'LOCAL_AGENT_PAIRING_REQUIRED', message: 'Run npm run agent on your computer, then pair it in Workspace Settings or Connection preflight. Tunnel registration does not establish a connection.' });
   }
 
   @Delete('tunnels/:id')
   @RequireRole('EDITOR')
-  deleteTunnel(@Param('id') id: string) {
+  deleteTunnel(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const tunnel = this.activeTunnels.get(id);
+    if (!tunnel || !this.store.getWorkspaceForOrg(tunnel.workspaceId, req.authUser.organisationId)) throw new NotFoundException({ code: 'TUNNEL_NOT_FOUND', message: 'Tunnel not found' });
     return { deleted: this.activeTunnels.delete(id) };
   }
 
@@ -1654,7 +1587,9 @@ export class ExecutionAndSyncController {
 
   @Post('proxy/capture/:id/stop')
   @RequireRole('EDITOR')
-  async stopCaptureSession(@Param('id') id: string) {
+  async stopCaptureSession(@Req() req: AuthedRequest, @Param('id') id: string) {
+    const session = this.proxyCapture.getSession(id);
+    if (!session || !this.store.getWorkspaceForOrg(session.workspaceId, req.authUser.organisationId)) throw new NotFoundException({ code: 'CAPTURE_NOT_FOUND', message: 'Capture session not found' });
     const stopped = await this.proxyCapture.stopSession(id);
     if (!stopped) throw new NotFoundException({ code: 'CAPTURE_NOT_FOUND', message: 'Capture session not found' });
     return stopped;
@@ -1728,7 +1663,6 @@ export class ExecutionAndSyncController {
   }
 
   // --- P9-03: Standalone Static Docs HTML Bundle Export & Custom Domain Mapping ---
-  private readonly customDomainTokens = new Map<string, string>();
 
   @Post('collections/:id/docs-domain')
   @RequireRole('EDITOR')
@@ -1741,14 +1675,17 @@ export class ExecutionAndSyncController {
     if (!col) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const body = z.object({ customDomain: z.string().min(1), token: z.string().min(1) }).parse(rawBody);
     const host = body.customDomain.trim().toLowerCase();
-    this.customDomainTokens.set(host, body.token.trim());
+    if (host.length > 253 || !/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host)) throw new BadRequestException({ code: 'INVALID_DOCS_DOMAIN', message: 'Enter a hostname such as docs.example.com without a scheme, port or path.' });
+    const link = this.store.sqlite.findShareLink(body.token.trim());
+    if (!link || link.collectionId !== col.id || link.workspaceId !== col.workspaceId) throw new BadRequestException({ code: 'INVALID_SHARE_TOKEN', message: 'Publish this collection before mapping its domain.' });
+    if (!this.store.sqlite.saveDocsDomain(host, col.id, body.token.trim())) throw new BadRequestException({ code: 'DOMAIN_IN_USE', message: 'This domain is already mapped to another collection.' });
     return { customDomain: host, token: body.token.trim() };
   }
 
   @Public()
   @Get('shared/domain/:host')
   resolveSharedByDomain(@Param('host') host: string, @Query('version') version?: string) {
-    const token = this.customDomainTokens.get(host.trim().toLowerCase());
+    const token = this.store.sqlite.findDocsDomain(host.trim().toLowerCase());
     if (!token) throw new NotFoundException({ code: 'DOMAIN_NOT_MAPPED', message: `No docs hub mapped to ${host}` });
     return this.getSharedCollection(token, version);
   }
