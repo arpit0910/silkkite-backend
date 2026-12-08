@@ -6,21 +6,7 @@ export declare const MonitorPolicySchema: z.ZodObject<{
     cooldownMinutes: z.ZodDefault<z.ZodNumber>;
     notifyRecovery: z.ZodDefault<z.ZodBoolean>;
     maintenanceUntil: z.ZodDefault<z.ZodNullable<z.ZodString>>;
-}, "strip", z.ZodTypeAny, {
-    runnerId: string | null;
-    runnerTokenRef: string | null;
-    failureThreshold: number;
-    cooldownMinutes: number;
-    notifyRecovery: boolean;
-    maintenanceUntil: string | null;
-}, {
-    runnerId?: string | null | undefined;
-    runnerTokenRef?: string | null | undefined;
-    failureThreshold?: number | undefined;
-    cooldownMinutes?: number | undefined;
-    notifyRecovery?: boolean | undefined;
-    maintenanceUntil?: string | null | undefined;
-}>;
+}, z.core.$strip>;
 export type MonitorPolicy = z.infer<typeof MonitorPolicySchema>;
 export declare function evaluateMonitorAlert(policy: MonitorPolicy, state: {
     failures: number;

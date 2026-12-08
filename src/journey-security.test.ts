@@ -5,12 +5,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import dns from 'node:dns';
+import { gzipSync } from 'node:zlib';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { AppModule } from './app.module.js';
 import { ControlPlaneStore } from './storage/control-plane-store.js';
-import { signSessionToken } from './auth/session.js';
+import { signSessionToken, verifySessionToken } from './auth/session.js';
 import { WorkspaceSchema, CollectionSchema, RequestDefinitionSchema } from './contracts/index.js';
+import { IdentityController } from './modules/identity.controller.js';
 import { SyncGateway } from './modules/sync.gateway.js';
 import { ProxyCaptureManager, verifySamlAssertionCertAndSig } from './engines/p9-enterprise/index.js';
 import { executionLookup, validateExecutionTarget } from './engines/request-engine/egress.js';
@@ -140,4 +142,45 @@ it('enforces session revocation even if the old single-device opt-out is set', a
   vi.stubEnv('SINGLE_DEVICE_SESSION', 'false');
   const token = signSessionToken({ userId: 'owner', email: 'owner@example.test', displayName: 'Owner', organisationId: 'org-safe', role: 'OWNER', sid: 'revoked-session' });
   expect((await call(token, '/workspaces')).status).toBe(401);
+});
+
+it('preserves binary capture bodies and returns complete decompressed upstream responses', async () => {
+  vi.stubEnv('ALLOW_LOCALHOST_EXECUTION', 'true'); vi.stubEnv('REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS', 'false');
+  const payload = Buffer.from([0, 255, 254, 128, 10]); let received = Buffer.alloc(0);
+  const upstream = createServer(async (req, res) => { const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk)); received = Buffer.concat(chunks); const compressed = gzipSync(Buffer.from('Complete compressed response')); res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Length': compressed.byteLength }).end(compressed); });
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const manager = new ProxyCaptureManager(), capture = await manager.startSession('w');
+  try {
+    const response = await fetch(`http://127.0.0.1:${capture.port}`, { method: 'POST', headers: { 'X-SilkKite-Target': `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`, 'Content-Type': 'application/octet-stream' }, body: payload });
+    expect(await response.text()).toBe('Complete compressed response'); expect(received).toEqual(payload);
+    expect(manager.getSession(capture.id)?.exchanges[0]?.requestBodyBase64).toBe(payload.toString('base64'));
+  } finally { await manager.stopSession(capture.id); upstream.closeAllConnections(); await new Promise<void>(resolve => upstream.close(() => resolve())); }
+});
+
+it('prevents administrators granting ownership by invitation and directs unknown members to invitations', async () => {
+  expect((await call(tokens.admin!, '/organisations/org-safe/invitations', 'POST', { email: 'admin@example.test', role: 'OWNER' })).status).toBe(403);
+  const unknown = await call(tokens.owner!, '/organisations/org-safe/members', 'POST', { email: 'not-registered@example.test', displayName: 'New user', role: 'VIEWER' });
+  expect(unknown.status).toBe(400); expect((await unknown.json() as { code: string }).code).toBe('INVITATION_REQUIRED');
+});
+
+it('uses current ownership when another API process has stale member records', async () => {
+  const staleProcess = new ControlPlaneStore(join(dir, 'db'));
+  const member = store.sqlite.listOrgMembers().find(item => item.userId === 'demoted')!;
+  try {
+    expect((await call(tokens.owner!, `/organisations/org-safe/members/${member.id}`, 'PATCH', { role: 'OWNER' })).status).toBe(200);
+    const controller = new IdentityController(staleProcess);
+    const admin = { authUser: { userId: 'admin', email: 'admin@example.test', displayName: 'Admin', organisationId: 'org-safe', role: 'ADMIN' }, headers: {} } as import('./auth/auth.guard.js').AuthedRequest;
+    expect(() => controller.updateMemberRole(admin, 'org-safe', member.id, { role: 'VIEWER' })).toThrow(/Only a team owner/);
+    expect(store.sqlite.findOrgMemberRole('org-safe', 'demoted')).toBe('OWNER');
+  } finally { staleProcess.onModuleDestroy(); await call(tokens.owner!, `/organisations/org-safe/members/${member.id}`, 'PATCH', { role: 'VIEWER' }); }
+});
+
+it('keeps team-change tokens revocable and rejects legacy sessionless tokens in production', async () => {
+  const created = await call(tokens.owner!, '/organisations', 'POST', { name: 'Revocable team' }); expect(created.status).toBe(201);
+  const { accessToken } = await created.json() as { accessToken: string };
+  const issued = verifySessionToken(accessToken)!; expect(issued.sid).toBeTruthy();
+  store.sqlite.clearActiveSession('owner'); expect((await call(accessToken, '/workspaces')).status).toBe(401);
+  vi.stubEnv('JWT_SIGNING_SECRET', 'session-revocation-regression-key-at-least-32-characters'); vi.stubEnv('NODE_ENV', 'production');
+  const identity = { userId: 'owner', email: 'owner@example.test', displayName: 'Owner', organisationId: 'org-safe', role: 'OWNER' as const };
+  expect(verifySessionToken(signSessionToken(identity))).toBeNull(); expect(verifySessionToken(signSessionToken({ ...identity, sid: 'signed-session' }))?.sid).toBe('signed-session'); vi.stubEnv('NODE_ENV', 'test');
 });

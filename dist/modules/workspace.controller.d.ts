@@ -7,10 +7,9 @@ export declare class WorkspaceController {
     listWorkspaces(req: AuthedRequest): {
         items: {
             id: string;
-            name: string;
-            version: number;
             organisationId: string;
             projectId: string;
+            name: string;
             visibility: "private" | "team" | "organisation";
             defaultAuth: {
                 type: "inherit";
@@ -25,9 +24,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -48,9 +47,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -69,16 +68,16 @@ export declare class WorkspaceController {
                 authKey: string;
                 algorithm: "sha256" | "sha1";
             };
+            version: number;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         }[];
     };
     createWorkspace(req: AuthedRequest, rawBody: unknown): {
         id: string;
-        name: string;
-        version: number;
         organisationId: string;
         projectId: string;
+        name: string;
         visibility: "private" | "team" | "organisation";
         defaultAuth: {
             type: "inherit";
@@ -93,9 +92,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -116,9 +115,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -137,15 +136,15 @@ export declare class WorkspaceController {
             authKey: string;
             algorithm: "sha256" | "sha1";
         };
+        version: number;
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
     updateWorkspace(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
-        name: string;
-        version: number;
         organisationId: string;
         projectId: string;
+        name: string;
         visibility: "private" | "team" | "organisation";
         defaultAuth: {
             type: "inherit";
@@ -160,9 +159,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -183,9 +182,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -204,6 +203,7 @@ export declare class WorkspaceController {
             authKey: string;
             algorithm: "sha256" | "sha1";
         };
+        version: number;
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
@@ -212,10 +212,9 @@ export declare class WorkspaceController {
         exportedAt: string;
         workspace: {
             id: string;
-            name: string;
-            version: number;
             organisationId: string;
             projectId: string;
+            name: string;
             visibility: "private" | "team" | "organisation";
             defaultAuth: {
                 type: "inherit";
@@ -230,9 +229,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -253,9 +252,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -274,22 +273,15 @@ export declare class WorkspaceController {
                 authKey: string;
                 algorithm: "sha256" | "sha1";
             };
+            version: number;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         };
         collections: {
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -303,9 +295,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -326,9 +318,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -359,6 +351,14 @@ export declare class WorkspaceController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;
@@ -366,10 +366,11 @@ export declare class WorkspaceController {
         }[];
         folders: {
             id: string;
-            description: string;
             workspaceId: string;
             collectionId: string;
+            parentFolderId: string | null;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -383,9 +384,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -406,9 +407,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -441,7 +442,6 @@ export declare class WorkspaceController {
             };
             sortOrder: number;
             version: number;
-            parentFolderId: string | null;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         }[];
@@ -455,16 +455,16 @@ export declare class WorkspaceController {
             method: string;
             urlTemplate: string;
             queryParams: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
@@ -481,9 +481,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -504,9 +504,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -529,42 +529,42 @@ export declare class WorkspaceController {
                 mode: "none";
             } | {
                 mode: "raw";
-                raw: string;
                 language: "text" | "json" | "xml" | "html" | "javascript";
+                raw: string;
             } | {
+                mode: "urlencoded";
                 entries: {
-                    value: string;
                     id: string;
                     key: string;
+                    value: string;
                     enabled: boolean;
                     description?: string | undefined;
                 }[];
-                mode: "urlencoded";
             } | {
+                mode: "multipart";
                 entries: ({
-                    value: string;
                     id: string;
-                    key: string;
-                    enabled: boolean;
                     fieldType: "text";
-                    description?: string | undefined;
+                    key: string;
+                    value: string;
+                    enabled: boolean;
                     contentType?: string | undefined;
+                    description?: string | undefined;
                 } | {
                     id: string;
-                    key: string;
-                    enabled: boolean;
                     fieldType: "file";
+                    key: string;
                     fileName: string;
-                    description?: string | undefined;
+                    enabled: boolean;
                     filePath?: string | undefined;
                     contentBase64?: string | undefined;
                     mimeType?: string | undefined;
+                    description?: string | undefined;
                 })[];
-                mode: "multipart";
             } | {
+                mode: "binary";
                 fileName: string;
                 mimeType: string;
-                mode: "binary";
                 filePath?: string | undefined;
                 contentBase64?: string | undefined;
             } | {
@@ -607,56 +607,48 @@ export declare class WorkspaceController {
         }[];
         environments: {
             id: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                description?: string | undefined;
-                secretRef?: string | undefined;
-                localOverride?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
-            version: number;
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+                localOverride?: string | undefined;
+                description?: string | undefined;
+            }[];
             isActive: boolean;
+            version: number;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         }[];
         examples: {
             id: string;
             workspaceId: string;
+            requestId: string;
             name: string;
+            statusCode: number;
+            statusText: string;
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
             body: string;
             version: number;
-            requestId: string;
-            statusCode: number;
-            statusText: string;
             createdAt?: string | undefined;
         }[];
     };
     listCollections(req: AuthedRequest, workspaceId?: string): {
         items: ({
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -670,9 +662,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -693,9 +685,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -726,6 +718,14 @@ export declare class WorkspaceController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;
@@ -735,10 +735,11 @@ export declare class WorkspaceController {
         })[];
         folders: {
             id: string;
-            description: string;
             workspaceId: string;
             collectionId: string;
+            parentFolderId: string | null;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -752,9 +753,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -775,9 +776,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -810,7 +811,6 @@ export declare class WorkspaceController {
             };
             sortOrder: number;
             version: number;
-            parentFolderId: string | null;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         }[];
@@ -824,16 +824,16 @@ export declare class WorkspaceController {
             method: string;
             urlTemplate: string;
             queryParams: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
@@ -850,9 +850,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -873,9 +873,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -898,42 +898,42 @@ export declare class WorkspaceController {
                 mode: "none";
             } | {
                 mode: "raw";
-                raw: string;
                 language: "text" | "json" | "xml" | "html" | "javascript";
+                raw: string;
             } | {
+                mode: "urlencoded";
                 entries: {
-                    value: string;
                     id: string;
                     key: string;
+                    value: string;
                     enabled: boolean;
                     description?: string | undefined;
                 }[];
-                mode: "urlencoded";
             } | {
+                mode: "multipart";
                 entries: ({
-                    value: string;
                     id: string;
-                    key: string;
-                    enabled: boolean;
                     fieldType: "text";
-                    description?: string | undefined;
+                    key: string;
+                    value: string;
+                    enabled: boolean;
                     contentType?: string | undefined;
+                    description?: string | undefined;
                 } | {
                     id: string;
-                    key: string;
-                    enabled: boolean;
                     fieldType: "file";
+                    key: string;
                     fileName: string;
-                    description?: string | undefined;
+                    enabled: boolean;
                     filePath?: string | undefined;
                     contentBase64?: string | undefined;
                     mimeType?: string | undefined;
+                    description?: string | undefined;
                 })[];
-                mode: "multipart";
             } | {
+                mode: "binary";
                 fileName: string;
                 mimeType: string;
-                mode: "binary";
                 filePath?: string | undefined;
                 contentBase64?: string | undefined;
             } | {
@@ -977,19 +977,19 @@ export declare class WorkspaceController {
         examples: {
             id: string;
             workspaceId: string;
+            requestId: string;
             name: string;
+            statusCode: number;
+            statusText: string;
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
             body: string;
             version: number;
-            requestId: string;
-            statusCode: number;
-            statusText: string;
             createdAt?: string | undefined;
         }[];
     };
@@ -1013,17 +1013,9 @@ export declare class WorkspaceController {
         joined: boolean;
         collection: {
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -1037,9 +1029,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -1060,9 +1052,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -1093,6 +1085,14 @@ export declare class WorkspaceController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;
@@ -1107,17 +1107,9 @@ export declare class WorkspaceController {
     mergeCollections(req: AuthedRequest, rawBody: unknown): {
         collection: {
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -1131,9 +1123,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -1154,9 +1146,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -1187,6 +1179,14 @@ export declare class WorkspaceController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;
@@ -1197,17 +1197,9 @@ export declare class WorkspaceController {
     };
     forkCollection(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
-        description: string;
-        variables: {
-            value: string;
-            id: string;
-            key: string;
-            enabled: boolean;
-            isSecret: boolean;
-            secretRef?: string | undefined;
-        }[];
         workspaceId: string;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -1221,9 +1213,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1244,9 +1236,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1277,6 +1269,14 @@ export declare class WorkspaceController {
                 importedFrom?: string | undefined;
             };
         };
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
         sortOrder: number;
         version: number;
         createdAt?: string | undefined;
@@ -1284,17 +1284,9 @@ export declare class WorkspaceController {
     };
     createCollection(req: AuthedRequest, rawBody: unknown): {
         id: string;
-        description: string;
-        variables: {
-            value: string;
-            id: string;
-            key: string;
-            enabled: boolean;
-            isSecret: boolean;
-            secretRef?: string | undefined;
-        }[];
         workspaceId: string;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -1308,9 +1300,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1331,9 +1323,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1364,6 +1356,14 @@ export declare class WorkspaceController {
                 importedFrom?: string | undefined;
             };
         };
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
         sortOrder: number;
         version: number;
         createdAt?: string | undefined;
@@ -1371,17 +1371,9 @@ export declare class WorkspaceController {
     };
     updateCollection(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
-        description: string;
-        variables: {
-            value: string;
-            id: string;
-            key: string;
-            enabled: boolean;
-            isSecret: boolean;
-            secretRef?: string | undefined;
-        }[];
         workspaceId: string;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -1395,9 +1387,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1418,9 +1410,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1451,6 +1443,14 @@ export declare class WorkspaceController {
                 importedFrom?: string | undefined;
             };
         };
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
         sortOrder: number;
         version: number;
         createdAt?: string | undefined;
@@ -1462,10 +1462,11 @@ export declare class WorkspaceController {
     };
     createFolder(req: AuthedRequest, rawBody: unknown): {
         id: string;
-        description: string;
         workspaceId: string;
         collectionId: string;
+        parentFolderId: string | null;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -1479,9 +1480,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1502,9 +1503,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1537,16 +1538,16 @@ export declare class WorkspaceController {
         };
         sortOrder: number;
         version: number;
-        parentFolderId: string | null;
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
     updateFolder(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
-        description: string;
         workspaceId: string;
         collectionId: string;
+        parentFolderId: string | null;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -1560,9 +1561,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1583,9 +1584,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1618,7 +1619,6 @@ export declare class WorkspaceController {
         };
         sortOrder: number;
         version: number;
-        parentFolderId: string | null;
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
@@ -1636,16 +1636,16 @@ export declare class WorkspaceController {
         method: string;
         urlTemplate: string;
         queryParams: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
         headers: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
@@ -1662,9 +1662,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1685,9 +1685,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1710,42 +1710,42 @@ export declare class WorkspaceController {
             mode: "none";
         } | {
             mode: "raw";
-            raw: string;
             language: "text" | "json" | "xml" | "html" | "javascript";
+            raw: string;
         } | {
+            mode: "urlencoded";
             entries: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
-            mode: "urlencoded";
         } | {
+            mode: "multipart";
             entries: ({
-                value: string;
                 id: string;
-                key: string;
-                enabled: boolean;
                 fieldType: "text";
-                description?: string | undefined;
+                key: string;
+                value: string;
+                enabled: boolean;
                 contentType?: string | undefined;
+                description?: string | undefined;
             } | {
                 id: string;
-                key: string;
-                enabled: boolean;
                 fieldType: "file";
+                key: string;
                 fileName: string;
-                description?: string | undefined;
+                enabled: boolean;
                 filePath?: string | undefined;
                 contentBase64?: string | undefined;
                 mimeType?: string | undefined;
+                description?: string | undefined;
             })[];
-            mode: "multipart";
         } | {
+            mode: "binary";
             fileName: string;
             mimeType: string;
-            mode: "binary";
             filePath?: string | undefined;
             contentBase64?: string | undefined;
         } | {
@@ -1796,16 +1796,16 @@ export declare class WorkspaceController {
         method: string;
         urlTemplate: string;
         queryParams: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
         headers: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
@@ -1822,9 +1822,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -1845,9 +1845,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -1870,42 +1870,42 @@ export declare class WorkspaceController {
             mode: "none";
         } | {
             mode: "raw";
-            raw: string;
             language: "text" | "json" | "xml" | "html" | "javascript";
+            raw: string;
         } | {
+            mode: "urlencoded";
             entries: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
-            mode: "urlencoded";
         } | {
+            mode: "multipart";
             entries: ({
-                value: string;
                 id: string;
-                key: string;
-                enabled: boolean;
                 fieldType: "text";
-                description?: string | undefined;
+                key: string;
+                value: string;
+                enabled: boolean;
                 contentType?: string | undefined;
+                description?: string | undefined;
             } | {
                 id: string;
-                key: string;
-                enabled: boolean;
                 fieldType: "file";
+                key: string;
                 fileName: string;
-                description?: string | undefined;
+                enabled: boolean;
                 filePath?: string | undefined;
                 contentBase64?: string | undefined;
                 mimeType?: string | undefined;
+                description?: string | undefined;
             })[];
-            mode: "multipart";
         } | {
+            mode: "binary";
             fileName: string;
             mimeType: string;
-            mode: "binary";
             filePath?: string | undefined;
             contentBase64?: string | undefined;
         } | {
@@ -1954,56 +1954,56 @@ export declare class WorkspaceController {
         items: {
             id: string;
             workspaceId: string;
+            requestId: string;
             name: string;
+            statusCode: number;
+            statusText: string;
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
             body: string;
             version: number;
-            requestId: string;
-            statusCode: number;
-            statusText: string;
             createdAt?: string | undefined;
         }[];
     };
     saveExample(req: AuthedRequest, rawBody: unknown): {
         id: string;
         workspaceId: string;
+        requestId: string;
         name: string;
+        statusCode: number;
+        statusText: string;
         headers: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
         body: string;
         version: number;
-        requestId: string;
-        statusCode: number;
-        statusText: string;
         createdAt?: string | undefined;
     };
     updateExample(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
         workspaceId: string;
+        requestId: string;
         name: string;
+        statusCode: number;
+        statusText: string;
         headers: {
-            value: string;
             id: string;
             key: string;
+            value: string;
             enabled: boolean;
             description?: string | undefined;
         }[];
         body: string;
         version: number;
-        requestId: string;
-        statusCode: number;
-        statusText: string;
         createdAt?: string | undefined;
     };
     deleteExample(req: AuthedRequest, id: string): {
@@ -2038,40 +2038,40 @@ export declare class WorkspaceController {
     listEnvironments(req: AuthedRequest, workspaceId?: string): {
         items: {
             id: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                description?: string | undefined;
-                secretRef?: string | undefined;
-                localOverride?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
-            version: number;
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+                localOverride?: string | undefined;
+                description?: string | undefined;
+            }[];
             isActive: boolean;
+            version: number;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         }[];
     };
     saveEnvironment(req: AuthedRequest, rawBody: unknown): {
         id: string;
-        variables: {
-            value: string;
-            id: string;
-            key: string;
-            enabled: boolean;
-            isSecret: boolean;
-            description?: string | undefined;
-            secretRef?: string | undefined;
-            localOverride?: string | undefined;
-        }[];
         workspaceId: string;
         name: string;
-        version: number;
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+            localOverride?: string | undefined;
+            description?: string | undefined;
+        }[];
         isActive: boolean;
+        version: number;
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
@@ -2121,17 +2121,9 @@ export declare class WorkspaceController {
     };
     importCatalogEntry(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
-        description: string;
-        variables: {
-            value: string;
-            id: string;
-            key: string;
-            enabled: boolean;
-            isSecret: boolean;
-            secretRef?: string | undefined;
-        }[];
         workspaceId: string;
         name: string;
+        description: string;
         auth: {
             type: "inherit";
         } | {
@@ -2145,9 +2137,9 @@ export declare class WorkspaceController {
             token: string;
             prefix: string;
         } | {
-            value: string;
             type: "apikey";
             key: string;
+            value: string;
             in: "query" | "header";
         } | {
             type: "oauth2";
@@ -2168,9 +2160,9 @@ export declare class WorkspaceController {
             service: string;
         } | {
             type: "oauth1";
-            token: string;
             consumerKey: string;
             consumerSecret: string;
+            token: string;
             tokenSecret: string;
         } | {
             type: "digest";
@@ -2201,6 +2193,14 @@ export declare class WorkspaceController {
                 importedFrom?: string | undefined;
             };
         };
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
         sortOrder: number;
         version: number;
         createdAt?: string | undefined;
@@ -2389,17 +2389,9 @@ export declare class WorkspaceController {
     syncSpecToCollection(req: AuthedRequest, id: string): {
         collection: {
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -2413,9 +2405,9 @@ export declare class WorkspaceController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -2436,9 +2428,9 @@ export declare class WorkspaceController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -2469,6 +2461,14 @@ export declare class WorkspaceController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;

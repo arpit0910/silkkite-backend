@@ -950,7 +950,7 @@ export class ExecutionAndSyncController {
     const input = z
       .object({
         url: z.string().url(),
-        headers: z.record(z.string()).optional(),
+        headers: z.record(z.string(), z.string()).optional(),
         maxEvents: z.number().int().min(1).max(200).default(20),
         timeoutMs: z.number().int().min(100).max(30_000).default(5000),
       })
@@ -1696,8 +1696,8 @@ export class ExecutionAndSyncController {
             enabled: true,
           })),
           queryParams: [],
-          body: ex.requestBody
-            ? { mode: 'raw', raw: ex.requestBody, rawLanguage: 'json' }
+          body: ex.requestBodyBase64 ? { mode: 'binary', fileName: 'captured-body.bin', contentBase64: ex.requestBodyBase64, mimeType: Object.entries(ex.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || 'application/octet-stream' } : ex.requestBody
+            ? { mode: 'raw', raw: ex.requestBody, language: /json/i.test(Object.entries(ex.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1] || '') ? 'json' : 'text' }
             : { mode: 'none' },
           auth: { type: 'inherit' },
           scripts: {

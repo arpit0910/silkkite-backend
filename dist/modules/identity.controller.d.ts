@@ -6,6 +6,7 @@ export declare class IdentityController {
     private readonly accountEmail;
     private readonly pkceStates;
     constructor(store: ControlPlaneStore);
+    private sessionIdFor;
     live(): {
         status: string;
         service: string;
@@ -127,10 +128,9 @@ export declare class IdentityController {
     createOrganisation(req: AuthedRequest, rawBody: unknown): {
         workspace: {
             id: string;
-            name: string;
-            version: number;
             organisationId: string;
             projectId: string;
+            name: string;
             visibility: "private" | "team" | "organisation";
             defaultAuth: {
                 type: "inherit";
@@ -145,9 +145,9 @@ export declare class IdentityController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -168,9 +168,9 @@ export declare class IdentityController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -189,6 +189,7 @@ export declare class IdentityController {
                 authKey: string;
                 algorithm: "sha256" | "sha1";
             };
+            version: number;
             createdAt?: string | undefined;
             updatedAt?: string | undefined;
         };

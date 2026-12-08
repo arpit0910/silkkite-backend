@@ -130,6 +130,13 @@ export class IdentityController {
 
   constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore) {}
 
+  private sessionIdFor(req: AuthedRequest): string {
+    if (req.authUser.sid) return req.authUser.sid;
+    const sid = newId('ses');
+    this.store.sqlite.setActiveSession(req.authUser.userId, sid, req.headers?.['user-agent']?.slice(0, 120));
+    return sid;
+  }
+
   @Public()
   @Get('health/live')
   live() {
@@ -177,7 +184,7 @@ export class IdentityController {
         version: 1,
       });
     } else {
-      const list = this.store.members.get(orgId) ?? [];
+      const list = this.store.listMembers(orgId);
       if (!list.some((m) => m.userId === userId)) {
         list.push({
           id: newId('mem'),
@@ -438,7 +445,7 @@ export class IdentityController {
     const input = SwitchOrgSchema.parse(rawBody);
     const org = this.store.organisations.get(input.organisationId);
     if (!org) throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Team not found' });
-    const members = this.store.members.get(input.organisationId) ?? [];
+    const members = this.store.listMembers(input.organisationId);
     const membership = members.find(
       (m) => m.userId === req.authUser.userId || m.email.toLowerCase() === req.authUser.email.toLowerCase(),
     );
@@ -451,7 +458,7 @@ export class IdentityController {
       displayName: req.authUser.displayName,
       organisationId: org.id,
       role: membership.role,
-      ...(req.authUser.sid ? { sid: req.authUser.sid } : {}),
+      sid: this.sessionIdFor(req),
     });
     return {
       accessToken,
@@ -591,6 +598,7 @@ export class IdentityController {
       displayName: req.authUser.displayName,
       organisationId: id,
       role: 'OWNER',
+      sid: this.sessionIdFor(req),
     });
     return { ...org, workspace, accessToken };
   }
@@ -611,6 +619,7 @@ export class IdentityController {
       throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot invite to another team' });
     }
     const input = CreateInviteSchema.parse(rawBody);
+    this.assertMemberChange(req, id, undefined, input.role);
     const inv = {
       id: newId('inv'),
       organisationId: id,
@@ -729,12 +738,15 @@ export class IdentityController {
     if (!org) {
       throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Team no longer exists' });
     }
-    const list = this.store.members.get(inv.organisationId) ?? [];
+    const list = this.store.listMembers(inv.organisationId);
     const existing = list.find(
       (m) => m.userId === req.authUser.userId || m.email.toLowerCase() === req.authUser.email.toLowerCase(),
     );
-    const role = RoleSchema.parse(inv.role);
+    let role = RoleSchema.parse(inv.role);
+    if (role === 'OWNER' && !(this.store.sqlite.listOrgMembers().some(member => member.organisationId === inv.organisationId && member.email.toLowerCase() === inv.invitedBy.toLowerCase() && member.role === 'OWNER'))) throw new ForbiddenException({ code: 'OWNER_INVITATION_REQUIRED', message: 'Ask a current team owner to issue a new ownership invitation.' });
     if (existing) {
+      if (existing.role === 'OWNER') role = 'OWNER';
+      existing.userId = req.authUser.userId; existing.email = req.authUser.email; existing.displayName = req.authUser.displayName;
       existing.role = role;
     } else {
       list.push({
@@ -756,7 +768,7 @@ export class IdentityController {
       displayName: req.authUser.displayName,
       organisationId: inv.organisationId,
       role,
-      ...(req.authUser.sid ? { sid: req.authUser.sid } : {}),
+      sid: this.sessionIdFor(req),
     });
     return {
       organisation: org,
@@ -782,7 +794,7 @@ export class IdentityController {
   @Get('organisations/:id/members')
   listMembers(@Req() req: AuthedRequest, @Param('id') id: string) {
     if (id !== req.authUser.organisationId) return { items: [] };
-    return { items: this.store.members.get(id) ?? [] };
+    return { items: this.store.listMembers(id) };
   }
 
   @Post('organisations/:id/members')
@@ -790,8 +802,10 @@ export class IdentityController {
   addMember(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
     if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
     const input = AddMemberSchema.parse(rawBody);
-    const userId = this.store.sqlite.findUserByEmail(input.email)?.id ?? `user-${Buffer.from(input.email).toString('hex').slice(0, 12)}`;
-    const list = this.store.members.get(id) ?? [];
+    const registered = this.store.sqlite.findUserByEmail(input.email);
+    if (!registered) throw new BadRequestException({ code: 'INVITATION_REQUIRED', message: 'This email does not have an account yet. Send a team invitation instead.' });
+    const userId = registered.id;
+    const list = this.store.listMembers(id);
     const existing = list.find((m) => m.userId === userId);
     this.assertMemberChange(req, id, existing, input.role);
     if (existing) {
@@ -832,7 +846,7 @@ export class IdentityController {
   ) {
     if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
     const role = RoleSchema.parse((rawBody as { role?: unknown })?.role);
-    const list = this.store.members.get(id) ?? [];
+    const list = this.store.listMembers(id);
     const found = list.find((m) => m.id === memberId);
     if (!found) return { updated: false };
     this.assertMemberChange(req, id, found, role);
@@ -845,7 +859,7 @@ export class IdentityController {
   @RequireRole('ADMIN')
   removeMember(@Req() req: AuthedRequest, @Param('id') id: string, @Param('memberId') memberId: string) {
     if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
-    const list = this.store.members.get(id) ?? [];
+    const list = this.store.listMembers(id);
     const found = list.find(member => member.id === memberId);
     if (!found) return { deleted: false };
     this.assertMemberChange(req, id, found, null);
@@ -856,7 +870,7 @@ export class IdentityController {
 
   private assertMemberChange(req: AuthedRequest, organisationId: string, member: { userId: string; role: Role } | undefined, nextRole: Role | null) {
     if ((member?.role === 'OWNER' || nextRole === 'OWNER') && req.authUser.role !== 'OWNER') throw new ForbiddenException({ code: 'OWNER_REQUIRED', message: 'Only a team owner can manage ownership.' });
-    if (member?.role === 'OWNER' && nextRole !== 'OWNER' && (this.store.members.get(organisationId) ?? []).filter(item => item.role === 'OWNER').length <= 1) throw new ConflictException({ code: 'LAST_OWNER_REQUIRED', message: 'Add another owner before removing or changing the last owner.' });
+    if (member?.role === 'OWNER' && nextRole !== 'OWNER' && (this.store.listMembers(organisationId)).filter(item => item.role === 'OWNER').length <= 1) throw new ConflictException({ code: 'LAST_OWNER_REQUIRED', message: 'Add another owner before removing or changing the last owner.' });
   }
 
   @Get('audit')
@@ -907,7 +921,7 @@ export class IdentityController {
         idpSsoUrl: z.string().default(''),
         idpCertPem: z.string().default(''),
         defaultRole: RoleSchema.default('VIEWER'),
-        groupRoleMap: z.record(RoleSchema).default({}),
+        groupRoleMap: z.record(z.string(), RoleSchema).default({}),
         scimEnabled: z.boolean().default(false),
         rotateScimToken: z.boolean().optional(),
       })
@@ -991,7 +1005,7 @@ export class IdentityController {
   @Get('scim/v2/Users')
   scimListUsers(@Headers('authorization') authHeader?: string) {
     const orgId = this.resolveScimOrg(authHeader);
-    const members = this.store.members.get(orgId) ?? [];
+    const members = this.store.listMembers(orgId);
     return {
       schemas: ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
       totalResults: members.length,
@@ -1038,7 +1052,7 @@ export class IdentityController {
       };
       this.store.sqlite.createUser(user);
     }
-    const list = this.store.members.get(orgId) ?? [];
+    const list = this.store.listMembers(orgId);
     let member = list.find((m) => m.userId === user.id);
     this.assertScimMemberChange(member, role);
     if (!body.active) { if (member) this.store.sqlite.deleteOrgMember(orgId, member.id); this.store.members.set(orgId, list.filter(item => item.userId !== user.id)); return { id: user.id, userName: email, active: false }; }
@@ -1077,7 +1091,7 @@ export class IdentityController {
     @Body() rawBody: unknown,
   ) {
     const orgId = this.resolveScimOrg(authHeader);
-    const list = this.store.members.get(orgId) ?? [];
+    const list = this.store.listMembers(orgId);
     const member = list.find((m) => m.userId === userId);
     if (!member) throw new NotFoundException({ code: 'SCIM_USER_NOT_FOUND', message: 'SCIM user not found' });
     const body = z.object({ displayName: z.string().min(1).max(120).optional(), active: z.boolean().optional(), roles: z.array(z.object({ value: RoleSchema })).max(5).optional() }).parse(rawBody);
@@ -1104,7 +1118,7 @@ export class IdentityController {
   @Delete('scim/v2/Users/:id')
   scimDeleteUser(@Headers('authorization') authHeader: string | undefined, @Param('id') userId: string) {
     const orgId = this.resolveScimOrg(authHeader);
-    const list = this.store.members.get(orgId) ?? [];
+    const list = this.store.listMembers(orgId);
     const member = list.find(item => item.userId === userId);
     this.assertScimMemberChange(member, null);
     if (member) this.store.sqlite.deleteOrgMember(orgId, member.id);
@@ -1143,7 +1157,7 @@ export class IdentityController {
       .parse(rawBody);
     const memberUserIds = body.members.map((m) => m.value);
     this.assertScimMemberChange(undefined, body.role);
-    for (const member of this.store.members.get(orgId) ?? []) if (memberUserIds.includes(member.userId)) this.assertScimMemberChange(member, body.role);
+    for (const member of this.store.listMembers(orgId)) if (memberUserIds.includes(member.userId)) this.assertScimMemberChange(member, body.role);
     const group = this.store.sqlite.upsertScimGroup({
       id: newId('scimgrp'),
       organisationId: orgId,
@@ -1153,7 +1167,7 @@ export class IdentityController {
       createdAt: new Date().toISOString(),
     });
     // Automated RBAC role sync for group members
-    const orgMembers = this.store.members.get(orgId) ?? [];
+    const orgMembers = this.store.listMembers(orgId);
     for (const uid of memberUserIds) {
       const m = orgMembers.find((item) => item.userId === uid);
       if (m) {

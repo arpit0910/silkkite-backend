@@ -37,7 +37,7 @@ export function validateWorkerResult(value: unknown, virtualUsers: number, maxRe
   const latency = z.number().finite().nonnegative();
   const result = z.object({ runId: z.string(), profile: z.enum(['steady', 'ramp-up', 'burst-spam', 'spike']), virtualUsers: count,
     totalRequests: count.max(maxRequests), passedRequests: count, failedRequests: count, rateLimitedCount: count,
-    statusBreakdown: z.record(count), durationMs: latency, rps: latency,
+    statusBreakdown: z.record(z.string(), count), durationMs: latency, rps: latency,
     latencyMs: z.object({ min: latency, avg: latency, p50: latency, p95: latency, p99: latency, max: latency }),
     latencySamplesMs: z.array(latency).max(maxRequests), slaPassed: z.boolean(), slaFailures: z.array(z.string()).max(10),
   }).parse(value);

@@ -119,6 +119,11 @@ let ControlPlaneStore = class ControlPlaneStore {
             this.sqlite.upsertOrgMember(member);
         }
     }
+    listMembers(organisationId) {
+        const members = this.sqlite.listOrgMembers().filter(member => member.organisationId === organisationId).map(member => ({ ...member, role: member.role }));
+        this.members.set(organisationId, members);
+        return members;
+    }
     getMemberRole(organisationId, userId) {
         const persisted = this.sqlite.findOrgMemberRole(organisationId, userId);
         if (persisted)

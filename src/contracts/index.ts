@@ -183,7 +183,7 @@ export const RequestDefinitionSchema = z.object({
     preRequest: { code: '', approved: true },
     postResponse: { code: '', approved: true },
   }),
-  settings: RequestSettingsSchema.default({}),
+  settings: RequestSettingsSchema.prefault({}),
   documentation: z.string().default(''),
   sortOrder: z.number().int().default(0),
   version: z.number().int().min(1).default(1),
@@ -329,7 +329,7 @@ export const ExecutionErrorSchema = z.object({
   category: ExecutionErrorCategorySchema,
   code: z.string(),
   message: z.string(),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
 });
 export type ExecutionError = z.infer<typeof ExecutionErrorSchema>;
 
@@ -421,7 +421,7 @@ export const ExecuteRequestPayloadSchema = z.object({
   environmentVariables: z.array(VariableEntrySchema).default([]),
   collectionVariables: z.array(VariableEntrySchema).default([]),
   globalVariables: z.array(VariableEntrySchema).default([]),
-  iterationData: z.record(z.string()).default({}),
+  iterationData: z.record(z.string(), z.string()).default({}),
   inheritedAuth: AuthConfigSchema.optional(),
   executionMode: ExecutionModeSchema.default('backend-runner'),
 });
@@ -468,7 +468,7 @@ export const SyncOperationSchema = z.object({
   entityId: z.string().min(1),
   action: z.enum(['create', 'update', 'delete']),
   baseRevision: z.number().int().nonnegative(),
-  payload: z.record(z.unknown()),
+  payload: z.record(z.string(), z.unknown()),
   timestamp: z.string(),
 });
 export type SyncOperation = z.infer<typeof SyncOperationSchema>;

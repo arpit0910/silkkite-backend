@@ -59,7 +59,9 @@ export class ProxyCaptureManager {
             req.on('end', async () => {
                 if (res.writableEnded || req.destroyed)
                     return;
-                const reqBody = Buffer.concat(chunks).toString('utf8');
+                const requestBuffer = Buffer.concat(chunks);
+                const reqBody = requestBuffer.toString('utf8');
+                const binaryBody = !Buffer.from(reqBody, 'utf8').equals(requestBuffer);
                 const rawUrl = req.url ?? '/';
                 const explicitTarget = req.headers['x-silkkite-target'];
                 const host = req.headers.host ?? 'localhost';
@@ -70,7 +72,7 @@ export class ProxyCaptureManager {
                         : `http://${host}${rawUrl}`;
                 const forwardHeaders = {};
                 for (const [k, v] of Object.entries(req.headers)) {
-                    if (!v || k.toLowerCase() === 'host' || k.toLowerCase() === 'proxy-connection' || k.toLowerCase() === 'x-silkkite-target')
+                    if (!v || ['host', 'proxy-connection', 'x-silkkite-target', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer'].includes(k.toLowerCase()))
                         continue;
                     forwardHeaders[k] = Array.isArray(v) ? v.join(', ') : v;
                 }
@@ -86,7 +88,7 @@ export class ProxyCaptureManager {
                         signal: AbortSignal.timeout(10000),
                         method: req.method ?? 'GET',
                         headers: forwardHeaders,
-                        body: ['GET', 'HEAD'].includes((req.method ?? 'GET').toUpperCase()) || !reqBody ? undefined : reqBody,
+                        body: ['GET', 'HEAD'].includes((req.method ?? 'GET').toUpperCase()) || !requestBuffer.length ? undefined : requestBuffer,
                     });
                     statusCode = upstream.status;
                     const reader = upstream.body?.getReader(), responseChunks = [];
@@ -109,7 +111,7 @@ export class ProxyCaptureManager {
                     const respBuf = Buffer.concat(responseChunks);
                     const respHeaders = {};
                     upstream.headers.forEach((val, key) => {
-                        if (key.toLowerCase() !== 'transfer-encoding' && key.toLowerCase() !== 'content-encoding') {
+                        if (!['transfer-encoding', 'content-encoding', 'content-length', 'connection', 'keep-alive'].includes(key.toLowerCase())) {
                             respHeaders[key] = val;
                         }
                     });
@@ -126,7 +128,8 @@ export class ProxyCaptureManager {
                     method: (req.method ?? 'GET').toUpperCase(),
                     url: targetUrl,
                     headers: forwardHeaders,
-                    requestBody: reqBody,
+                    requestBody: binaryBody ? '' : reqBody,
+                    ...(binaryBody ? { requestBodyBase64: requestBuffer.toString('base64') } : {}),
                     statusCode,
                     durationMs: Date.now() - start,
                     capturedAt: new Date().toISOString(),

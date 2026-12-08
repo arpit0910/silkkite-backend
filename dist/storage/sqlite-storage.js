@@ -1220,7 +1220,7 @@ export class SqliteStorage {
         this.db
             .prepare(`INSERT INTO org_members (id, organisation_id, user_id, email, display_name, role, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET role = excluded.role, display_name = excluded.display_name`)
+         ON CONFLICT(id) DO UPDATE SET user_id = excluded.user_id, email = excluded.email, role = excluded.role, display_name = excluded.display_name`)
             .run(member.id, member.organisationId, member.userId, member.email.toLowerCase(), member.displayName, member.role, member.createdAt);
     }
     findOrgMemberRole(organisationId, userId) {

@@ -48,6 +48,8 @@ export function verifySessionToken(token) {
         const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
         if (parsed.exp && parsed.exp < Math.floor(Date.now() / 1000))
             return null;
+        if (process.env.NODE_ENV === 'production' && !parsed.sid)
+            return null;
         return {
             userId: parsed.userId,
             email: parsed.email,

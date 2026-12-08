@@ -132,6 +132,12 @@ export class ControlPlaneStore implements OnModuleDestroy {
     }
   }
 
+  listMembers(organisationId: string): OrganisationMemberRecord[] {
+    const members = this.sqlite.listOrgMembers().filter(member => member.organisationId === organisationId).map(member => ({ ...member, role: member.role as Role }));
+    this.members.set(organisationId, members);
+    return members;
+  }
+
   getMemberRole(organisationId: string, userId: string): Role | null {
     const persisted = this.sqlite.findOrgMemberRole(organisationId, userId);
     if (persisted) return persisted as Role;

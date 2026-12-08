@@ -13,33 +13,27 @@ export declare class ExecutionAndSyncController {
     private readonly statefulMockStore;
     constructor(store: ControlPlaneStore, monitors: MonitorService);
     executeRequest(req: AuthedRequest, rawBody: unknown, response: Response): Promise<{
-        status: "cancelled" | "completed" | "failed";
-        contentType: string | null;
-        headers: {
-            value: string;
-            name: string;
-        }[];
-        statusCode: number | null;
-        statusText: string;
-        error: {
-            code: string;
-            message: string;
-            category: "validation" | "variable" | "dns" | "tls" | "timeout" | "cancelled" | "transport" | "redirect" | "size_limit" | "policy_blocked" | "script" | "assertion";
-            details?: Record<string, unknown> | undefined;
-        } | null;
         runId: string;
         executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-        cookies: {
-            value: string;
+        status: "cancelled" | "completed" | "failed";
+        statusCode: number | null;
+        statusText: string;
+        headers: {
             name: string;
-            path?: string | undefined;
+            value: string;
+        }[];
+        cookies: {
+            name: string;
+            value: string;
             domain?: string | undefined;
+            path?: string | undefined;
             httpOnly?: boolean | undefined;
             secure?: boolean | undefined;
             expires?: string | undefined;
         }[];
         bodyText: string | null;
         bodyBase64: string | null;
+        contentType: string | null;
         byteCount: number;
         truncated: boolean;
         timings: {
@@ -58,6 +52,12 @@ export declare class ExecutionAndSyncController {
             error?: string | undefined;
         }[];
         consoleOutput: string[];
+        error: {
+            category: "validation" | "variable" | "dns" | "tls" | "timeout" | "cancelled" | "transport" | "redirect" | "size_limit" | "policy_blocked" | "script" | "assertion";
+            code: string;
+            message: string;
+            details?: Record<string, unknown> | undefined;
+        } | null;
         startedAt: string;
         finishedAt: string;
         requestId?: string | undefined;
@@ -67,14 +67,14 @@ export declare class ExecutionAndSyncController {
         } | undefined;
         redactedRequest?: {
             method: string;
+            url: string;
             headers: {
-                value: string;
                 id: string;
                 key: string;
+                value: string;
                 enabled: boolean;
                 description?: string | undefined;
             }[];
-            url: string;
         } | undefined;
     }>;
     runCollectionEndpoint(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<CollectionRunSummary>;
@@ -137,33 +137,27 @@ export declare class ExecutionAndSyncController {
     };
     listHistory(req: AuthedRequest, workspaceId?: string): {
         items: {
-            status: "cancelled" | "completed" | "failed";
-            contentType: string | null;
-            headers: {
-                value: string;
-                name: string;
-            }[];
-            statusCode: number | null;
-            statusText: string;
-            error: {
-                code: string;
-                message: string;
-                category: "validation" | "variable" | "dns" | "tls" | "timeout" | "cancelled" | "transport" | "redirect" | "size_limit" | "policy_blocked" | "script" | "assertion";
-                details?: Record<string, unknown> | undefined;
-            } | null;
             runId: string;
             executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-            cookies: {
-                value: string;
+            status: "cancelled" | "completed" | "failed";
+            statusCode: number | null;
+            statusText: string;
+            headers: {
                 name: string;
-                path?: string | undefined;
+                value: string;
+            }[];
+            cookies: {
+                name: string;
+                value: string;
                 domain?: string | undefined;
+                path?: string | undefined;
                 httpOnly?: boolean | undefined;
                 secure?: boolean | undefined;
                 expires?: string | undefined;
             }[];
             bodyText: string | null;
             bodyBase64: string | null;
+            contentType: string | null;
             byteCount: number;
             truncated: boolean;
             timings: {
@@ -182,6 +176,12 @@ export declare class ExecutionAndSyncController {
                 error?: string | undefined;
             }[];
             consoleOutput: string[];
+            error: {
+                category: "validation" | "variable" | "dns" | "tls" | "timeout" | "cancelled" | "transport" | "redirect" | "size_limit" | "policy_blocked" | "script" | "assertion";
+                code: string;
+                message: string;
+                details?: Record<string, unknown> | undefined;
+            } | null;
             startedAt: string;
             finishedAt: string;
             requestId?: string | undefined;
@@ -191,14 +191,14 @@ export declare class ExecutionAndSyncController {
             } | undefined;
             redactedRequest?: {
                 method: string;
+                url: string;
                 headers: {
-                    value: string;
                     id: string;
                     key: string;
+                    value: string;
                     enabled: boolean;
                     description?: string | undefined;
                 }[];
-                url: string;
             } | undefined;
         }[];
     };
@@ -439,15 +439,15 @@ export declare class ExecutionAndSyncController {
         createdAt: string;
         config: {
             branding: {
-                logoUrl?: string | undefined;
                 title?: string | undefined;
+                logoUrl?: string | undefined;
                 accentColor?: string | undefined;
                 customCss?: string | undefined;
                 footerText?: string | undefined;
             };
             versions: {
-                collectionId: string;
                 version: string;
+                collectionId: string;
                 label?: string | undefined;
             }[];
             hubCollectionIds: string[];
@@ -482,16 +482,16 @@ export declare class ExecutionAndSyncController {
                     method: string;
                     urlTemplate: string;
                     queryParams: {
-                        value: string;
                         id: string;
                         key: string;
+                        value: string;
                         enabled: boolean;
                         description?: string | undefined;
                     }[];
                     headers: {
-                        value: string;
                         id: string;
                         key: string;
+                        value: string;
                         enabled: boolean;
                         description?: string | undefined;
                     }[];
@@ -508,9 +508,9 @@ export declare class ExecutionAndSyncController {
                         token: string;
                         prefix: string;
                     } | {
-                        value: string;
                         type: "apikey";
                         key: string;
+                        value: string;
                         in: "query" | "header";
                     } | {
                         type: "oauth2";
@@ -531,9 +531,9 @@ export declare class ExecutionAndSyncController {
                         service: string;
                     } | {
                         type: "oauth1";
-                        token: string;
                         consumerKey: string;
                         consumerSecret: string;
+                        token: string;
                         tokenSecret: string;
                     } | {
                         type: "digest";
@@ -556,42 +556,42 @@ export declare class ExecutionAndSyncController {
                         mode: "none";
                     } | {
                         mode: "raw";
-                        raw: string;
                         language: "text" | "json" | "xml" | "html" | "javascript";
+                        raw: string;
                     } | {
+                        mode: "urlencoded";
                         entries: {
-                            value: string;
                             id: string;
                             key: string;
+                            value: string;
                             enabled: boolean;
                             description?: string | undefined;
                         }[];
-                        mode: "urlencoded";
                     } | {
+                        mode: "multipart";
                         entries: ({
-                            value: string;
                             id: string;
-                            key: string;
-                            enabled: boolean;
                             fieldType: "text";
-                            description?: string | undefined;
+                            key: string;
+                            value: string;
+                            enabled: boolean;
                             contentType?: string | undefined;
+                            description?: string | undefined;
                         } | {
                             id: string;
-                            key: string;
-                            enabled: boolean;
                             fieldType: "file";
+                            key: string;
                             fileName: string;
-                            description?: string | undefined;
+                            enabled: boolean;
                             filePath?: string | undefined;
                             contentBase64?: string | undefined;
                             mimeType?: string | undefined;
+                            description?: string | undefined;
                         })[];
-                        mode: "multipart";
                     } | {
+                        mode: "binary";
                         fileName: string;
                         mimeType: string;
-                        mode: "binary";
                         filePath?: string | undefined;
                         contentBase64?: string | undefined;
                     } | {
@@ -722,17 +722,9 @@ export declare class ExecutionAndSyncController {
     importCaptureSession(req: AuthedRequest, id: string, rawBody: unknown): {
         collection: {
             id: string;
-            description: string;
-            variables: {
-                value: string;
-                id: string;
-                key: string;
-                enabled: boolean;
-                isSecret: boolean;
-                secretRef?: string | undefined;
-            }[];
             workspaceId: string;
             name: string;
+            description: string;
             auth: {
                 type: "inherit";
             } | {
@@ -746,9 +738,9 @@ export declare class ExecutionAndSyncController {
                 token: string;
                 prefix: string;
             } | {
-                value: string;
                 type: "apikey";
                 key: string;
+                value: string;
                 in: "query" | "header";
             } | {
                 type: "oauth2";
@@ -769,9 +761,9 @@ export declare class ExecutionAndSyncController {
                 service: string;
             } | {
                 type: "oauth1";
-                token: string;
                 consumerKey: string;
                 consumerSecret: string;
+                token: string;
                 tokenSecret: string;
             } | {
                 type: "digest";
@@ -802,6 +794,14 @@ export declare class ExecutionAndSyncController {
                     importedFrom?: string | undefined;
                 };
             };
+            variables: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                isSecret: boolean;
+                secretRef?: string | undefined;
+            }[];
             sortOrder: number;
             version: number;
             createdAt?: string | undefined;
@@ -842,16 +842,16 @@ export declare class ExecutionAndSyncController {
                     method: string;
                     urlTemplate: string;
                     queryParams: {
-                        value: string;
                         id: string;
                         key: string;
+                        value: string;
                         enabled: boolean;
                         description?: string | undefined;
                     }[];
                     headers: {
-                        value: string;
                         id: string;
                         key: string;
+                        value: string;
                         enabled: boolean;
                         description?: string | undefined;
                     }[];
@@ -868,9 +868,9 @@ export declare class ExecutionAndSyncController {
                         token: string;
                         prefix: string;
                     } | {
-                        value: string;
                         type: "apikey";
                         key: string;
+                        value: string;
                         in: "query" | "header";
                     } | {
                         type: "oauth2";
@@ -891,9 +891,9 @@ export declare class ExecutionAndSyncController {
                         service: string;
                     } | {
                         type: "oauth1";
-                        token: string;
                         consumerKey: string;
                         consumerSecret: string;
+                        token: string;
                         tokenSecret: string;
                     } | {
                         type: "digest";
@@ -916,42 +916,42 @@ export declare class ExecutionAndSyncController {
                         mode: "none";
                     } | {
                         mode: "raw";
-                        raw: string;
                         language: "text" | "json" | "xml" | "html" | "javascript";
+                        raw: string;
                     } | {
+                        mode: "urlencoded";
                         entries: {
-                            value: string;
                             id: string;
                             key: string;
+                            value: string;
                             enabled: boolean;
                             description?: string | undefined;
                         }[];
-                        mode: "urlencoded";
                     } | {
+                        mode: "multipart";
                         entries: ({
-                            value: string;
                             id: string;
-                            key: string;
-                            enabled: boolean;
                             fieldType: "text";
-                            description?: string | undefined;
+                            key: string;
+                            value: string;
+                            enabled: boolean;
                             contentType?: string | undefined;
+                            description?: string | undefined;
                         } | {
                             id: string;
-                            key: string;
-                            enabled: boolean;
                             fieldType: "file";
+                            key: string;
                             fileName: string;
-                            description?: string | undefined;
+                            enabled: boolean;
                             filePath?: string | undefined;
                             contentBase64?: string | undefined;
                             mimeType?: string | undefined;
+                            description?: string | undefined;
                         })[];
-                        mode: "multipart";
                     } | {
+                        mode: "binary";
                         fileName: string;
                         mimeType: string;
-                        mode: "binary";
                         filePath?: string | undefined;
                         contentBase64?: string | undefined;
                     } | {

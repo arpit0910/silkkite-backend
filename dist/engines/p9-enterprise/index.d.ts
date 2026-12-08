@@ -7,6 +7,7 @@ export interface CapturedExchange {
     url: string;
     headers: Record<string, string>;
     requestBody: string;
+    requestBodyBase64?: string;
     statusCode: number;
     durationMs: number;
     capturedAt: string;

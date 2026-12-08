@@ -4,20 +4,22 @@ export declare const AiDiagnosticsSchema: z.ZodObject<{
         statusCode: z.ZodNumber;
         totalMs: z.ZodNumber;
         byteCount: z.ZodNumber;
-        executionMode: z.ZodEnum<["backend-runner", "browser-direct", "local-agent", "remote-runner", "cli"]>;
-    }, "strip", z.ZodTypeAny, {
-        statusCode: number;
-        totalMs: number;
-        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-        byteCount: number;
-    }, {
-        statusCode: number;
-        totalMs: number;
-        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-        byteCount: number;
-    }>>;
+        executionMode: z.ZodEnum<{
+            "browser-direct": "browser-direct";
+            "backend-runner": "backend-runner";
+            "local-agent": "local-agent";
+            "remote-runner": "remote-runner";
+            cli: "cli";
+        }>;
+    }, z.core.$strip>>;
     method: z.ZodString;
-    executionMode: z.ZodEnum<["backend-runner", "browser-direct", "local-agent", "remote-runner", "cli"]>;
+    executionMode: z.ZodEnum<{
+        "browser-direct": "browser-direct";
+        "backend-runner": "backend-runner";
+        "local-agent": "local-agent";
+        "remote-runner": "remote-runner";
+        cli: "cli";
+    }>;
     statusCode: z.ZodNullable<z.ZodNumber>;
     errorCode: z.ZodOptional<z.ZodString>;
     errorCategory: z.ZodOptional<z.ZodString>;
@@ -27,42 +29,6 @@ export declare const AiDiagnosticsSchema: z.ZodObject<{
     timeoutMs: z.ZodNumber;
     totalMs: z.ZodNumber;
     failedAssertions: z.ZodNumber;
-}, "strip", z.ZodTypeAny, {
-    timeoutMs: number;
-    verifyTls: boolean;
-    method: string;
-    statusCode: number | null;
-    totalMs: number;
-    executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-    failedAssertions: number;
-    localTarget: boolean;
-    hasAuth: boolean;
-    previousSuccess?: {
-        statusCode: number;
-        totalMs: number;
-        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-        byteCount: number;
-    } | undefined;
-    errorCode?: string | undefined;
-    errorCategory?: string | undefined;
-}, {
-    timeoutMs: number;
-    verifyTls: boolean;
-    method: string;
-    statusCode: number | null;
-    totalMs: number;
-    executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-    failedAssertions: number;
-    localTarget: boolean;
-    hasAuth: boolean;
-    previousSuccess?: {
-        statusCode: number;
-        totalMs: number;
-        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
-        byteCount: number;
-    } | undefined;
-    errorCode?: string | undefined;
-    errorCategory?: string | undefined;
-}>;
+}, z.core.$strip>;
 export type AiDiagnostics = z.infer<typeof AiDiagnosticsSchema>;
 export declare function diagnoseRequest(context?: AiDiagnostics): string;

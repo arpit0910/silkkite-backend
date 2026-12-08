@@ -6,98 +6,25 @@ export declare const AccessControlInputSchema: z.ZodObject<{
     requestId: z.ZodString;
     environmentId: z.ZodOptional<z.ZodString>;
     authorized: z.ZodLiteral<true>;
-    identities: z.ZodEffects<z.ZodArray<z.ZodObject<{
+    identities: z.ZodArray<z.ZodObject<{
         name: z.ZodString;
         token: z.ZodDefault<z.ZodString>;
         tokenVariable: z.ZodOptional<z.ZodString>;
-        expected: z.ZodEnum<["allow", "deny"]>;
-        pathVariables: z.ZodOptional<z.ZodEffects<z.ZodRecord<z.ZodString, z.ZodString>, Record<string, string>, Record<string, string>>>;
+        expected: z.ZodEnum<{
+            allow: "allow";
+            deny: "deny";
+        }>;
+        pathVariables: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodString>>;
         expectedJson: z.ZodOptional<z.ZodObject<{
-            path: z.ZodEffects<z.ZodString, string, string>;
-            equals: z.ZodUnion<[z.ZodString, z.ZodNumber, z.ZodBoolean, z.ZodNull]>;
-        }, "strip", z.ZodTypeAny, {
-            path: string;
-            equals: string | number | boolean | null;
-        }, {
-            path: string;
-            equals: string | number | boolean | null;
-        }>>;
-    }, "strip", z.ZodTypeAny, {
-        expected: "allow" | "deny";
-        token: string;
-        name: string;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }, {
-        expected: "allow" | "deny";
-        name: string;
-        token?: string | undefined;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }>, "many">, {
-        expected: "allow" | "deny";
-        token: string;
-        name: string;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }[], {
-        expected: "allow" | "deny";
-        name: string;
-        token?: string | undefined;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }[]>;
-}, "strip", z.ZodTypeAny, {
-    requestId: string;
-    authorized: true;
-    identities: {
-        expected: "allow" | "deny";
-        token: string;
-        name: string;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }[];
-    environmentId?: string | undefined;
-}, {
-    requestId: string;
-    authorized: true;
-    identities: {
-        expected: "allow" | "deny";
-        name: string;
-        token?: string | undefined;
-        tokenVariable?: string | undefined;
-        pathVariables?: Record<string, string> | undefined;
-        expectedJson?: {
-            path: string;
-            equals: string | number | boolean | null;
-        } | undefined;
-    }[];
-    environmentId?: string | undefined;
-}>;
+            path: z.ZodString;
+            equals: z.ZodUnion<readonly [z.ZodString, z.ZodNumber, z.ZodBoolean, z.ZodNull]>;
+        }, z.core.$strip>>;
+    }, z.core.$strip>>;
+}, z.core.$strip>;
 export declare function resolveAccessIdentities(identities: z.infer<typeof AccessControlInputSchema>['identities'], scopes: ScopedVariableMap): {
-    expected: "allow" | "deny";
-    token: string;
     name: string;
+    token: string;
+    expected: "allow" | "deny";
     tokenVariable?: string | undefined;
     pathVariables?: Record<string, string> | undefined;
     expectedJson?: {
