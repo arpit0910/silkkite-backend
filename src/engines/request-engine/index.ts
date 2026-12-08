@@ -1,3 +1,4 @@
+import { executionLookup } from './egress.js';
 import http from 'node:http';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
@@ -135,6 +136,7 @@ async function dispatchWithNodeHttp(
   body: Buffer | null,
   settings: ExecutionContext['request']['settings'],
   signal: AbortSignal,
+  enforceDnsPolicy: boolean,
   clientCert?: ClientCertificateConfig,
 ): Promise<RawHopResponse> {
   const start = performance.now();
@@ -166,7 +168,8 @@ async function dispatchWithNodeHttp(
 
     const reqOptions: https.RequestOptions = {
       protocol: url.protocol,
-      hostname: url.hostname,
+      hostname: url.hostname.replace(/^\[|\]$/g, ''),
+      ...(enforceDnsPolicy ? { lookup: executionLookup } : {}),
       port: url.port || (isHttps ? 443 : 80),
       path: `${url.pathname}${url.search}`,
       method,
@@ -284,10 +287,12 @@ async function dispatchWithUndici(
   body: Buffer | null,
   settings: ExecutionContext['request']['settings'],
   signal: AbortSignal,
+  enforceDnsPolicy: boolean,
 ): Promise<RawHopResponse> {
   const start = performance.now();
   const dispatcher = new UndiciAgent({
     connect: {
+      ...(enforceDnsPolicy ? { lookup: executionLookup } : {}),
       rejectUnauthorized: settings.verifyTls,
       timeout: settings.timeoutMs,
     },
@@ -472,6 +477,7 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
                 currentBody,
                 request.settings,
                 context.signal,
+                context.executionMode !== 'local-agent',
                 matchedCert,
               )
             : dispatchWithUndici(
@@ -481,6 +487,7 @@ export class HttpProtocolAdapter implements ProtocolAdapter {
                 currentBody,
                 request.settings,
                 context.signal,
+                context.executionMode !== 'local-agent',
               );
 
         let attempt = 0;

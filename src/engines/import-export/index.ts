@@ -1,3 +1,4 @@
+import { inspectPostmanCompatibility } from './migration-report.js';
 import { createHash } from 'node:crypto';
 import type {
   AuthConfig,
@@ -459,6 +460,8 @@ export function importPostmanCollection(rawJson: unknown, workspaceId: string): 
   const warnings: ImportWarning[] = [];
   const unsupportedFeatures: string[] = [];
   let quarantinedScriptCount = 0;
+  const compatibility = inspectPostmanCompatibility(rawJson);
+  warnings.push(...compatibility.warnings); unsupportedFeatures.push(...compatibility.unsupportedFeatures);
   const colId = stableId('col', doc.info._postman_id ?? doc.info.name ?? 'postman-collection');
   const colScripts = extractPostmanScripts(doc.event);
   quarantinedScriptCount += colScripts.count;
@@ -589,33 +592,12 @@ export function importPostmanCollection(rawJson: unknown, workspaceId: string): 
       } else if (pmBody?.mode === 'formdata') {
         body = {
           mode: 'multipart',
-          entries: (pmBody.formdata ?? []).map((f, fIdx) => {
-            const rawSrc = (f as { src?: unknown }).src;
-            const srcPath =
-              typeof rawSrc === 'string'
-                ? rawSrc
-                : Array.isArray(rawSrc) && typeof rawSrc[0] === 'string'
-                  ? rawSrc[0]
-                  : undefined;
-            const desc = typeof f.description === 'string' ? f.description : undefined;
-            return f.type === 'file'
-              ? {
-                  id: stableId('mp', `${reqId}:${fIdx}:${f.key ?? ''}`),
-                  fieldType: 'file' as const,
-                  key: f.key ?? '',
-                  fileName: srcPath ? srcPath.split(/[\\/]/).pop() || 'file.bin' : 'file.bin',
-                  filePath: srcPath,
-                  enabled: !f.disabled,
-                  description: desc,
-                }
-              : {
-                  id: stableId('mp', `${reqId}:${fIdx}:${f.key ?? ''}`),
-                  fieldType: 'text' as const,
-                  key: f.key ?? '',
-                  value: String(f.value ?? ''),
-                  enabled: !f.disabled,
-                  description: desc,
-                };
+          entries: (pmBody.formdata ?? []).flatMap<import('../../contracts/index.js').MultipartField>((field, fieldIndex) => {
+            const description = typeof field.description === 'string' ? field.description : undefined;
+            if (field.type !== 'file') return [{ id: stableId('mp', `${reqId}:${fieldIndex}`), fieldType: 'text', key: field.key ?? '', value: String(field.value ?? ''), enabled: !field.disabled, description }];
+            const raw: unknown = field.src;
+            const sources = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw.filter((value): value is string => typeof value === 'string') : [];
+            return (sources.length ? sources : ['']).map((source, index) => ({ id: stableId('mp', `${reqId}:${fieldIndex}:${index}`), fieldType: 'file', key: field.key ?? '', fileName: source.split(/[\\/]/).pop() || 'file.bin', filePath: source || undefined, enabled: !field.disabled, description }));
           }),
         };
       } else if (pmBody?.mode === 'graphql' && pmBody.graphql) {

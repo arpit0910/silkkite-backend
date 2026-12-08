@@ -1,8 +1,8 @@
+import type { CollectionReview } from '../contracts/collection-review.js';
 import { type AuthedRequest } from '../auth/auth.guard.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare class WorkspaceController {
     private readonly store;
-    private readonly pullRequests;
     constructor(store: ControlPlaneStore);
     listWorkspaces(req: AuthedRequest): {
         items: {
@@ -2084,90 +2084,19 @@ export declare class WorkspaceController {
         findings: import("../engines/import-export/openapi.js").GovernanceFinding[];
     };
     listCollectionPrs(req: AuthedRequest, id: string): {
-        items: {
-            id: string;
-            organisationId: string;
-            sourceCollectionId: string;
-            targetCollectionId: string;
-            title: string;
-            status: "open" | "merged";
-            createdBy: string;
-            createdAt: string;
-            diff: {
-                added: Array<{
-                    name: string;
-                    method: string;
-                    urlTemplate: string;
-                }>;
-                modified: Array<{
-                    name: string;
-                    method: string;
-                    urlTemplate: string;
-                }>;
-                removed: Array<{
-                    name: string;
-                    method: string;
-                    urlTemplate: string;
-                }>;
-            };
-        }[];
+        items: CollectionReview[];
     };
-    createCollectionPr(req: AuthedRequest, sourceId: string, rawBody: unknown): {
-        id: string;
-        organisationId: string;
-        sourceCollectionId: string;
-        targetCollectionId: string;
-        title: string;
-        status: "open";
-        createdBy: string;
-        createdAt: string;
-        diff: {
-            added: {
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }[];
-            modified: {
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }[];
-            removed: {
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }[];
-        };
-    };
-    mergeCollectionPr(req: AuthedRequest, prId: string): {
-        id: string;
-        organisationId: string;
-        sourceCollectionId: string;
-        targetCollectionId: string;
-        title: string;
-        status: "open" | "merged";
-        createdBy: string;
-        createdAt: string;
-        diff: {
-            added: Array<{
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }>;
-            modified: Array<{
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }>;
-            removed: Array<{
-                name: string;
-                method: string;
-                urlTemplate: string;
-            }>;
-        };
-    };
+    createCollectionPr(req: AuthedRequest, sourceId: string, rawBody: unknown): CollectionReview;
+    private reviewFingerprint;
+    private ownedReview;
+    private assertReviewCurrent;
+    commentCollectionPr(req: AuthedRequest, id: string, rawBody: unknown): CollectionReview;
+    approveCollectionPr(req: AuthedRequest, id: string): CollectionReview;
+    recordCollectionPrCi(req: AuthedRequest, id: string, rawBody: unknown): CollectionReview;
+    mergeCollectionPr(req: AuthedRequest, prId: string): CollectionReview;
     listCatalog(req: AuthedRequest): {
         items: {
+            tags: string[];
             collectionId: string;
             organisationId: string;
             name: string;
@@ -2175,7 +2104,107 @@ export declare class WorkspaceController {
             requestCount: number;
             publishedBy: string;
             publishedAt: string;
+            owner: string;
+            lifecycle: "draft" | "active" | "deprecated";
+            version: string;
         }[];
+        imports: {
+            updateAvailable: boolean;
+            collectionId: string;
+            collectionName: string;
+            sourceId: string;
+            importedVersion: string;
+            currentVersion: string;
+            currentPublishedAt: string;
+            importedPublishedAt: string;
+        }[];
+    };
+    importCatalogEntry(req: AuthedRequest, id: string, rawBody: unknown): {
+        id: string;
+        description: string;
+        variables: {
+            value: string;
+            id: string;
+            key: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
+        workspaceId: string;
+        name: string;
+        auth: {
+            type: "inherit";
+        } | {
+            type: "none";
+        } | {
+            type: "basic";
+            username: string;
+            password: string;
+        } | {
+            type: "bearer";
+            token: string;
+            prefix: string;
+        } | {
+            value: string;
+            type: "apikey";
+            key: string;
+            in: "query" | "header";
+        } | {
+            type: "oauth2";
+            grantType: "authorization_code_pkce" | "client_credentials";
+            accessToken: string;
+            tokenUrl: string;
+            authorizationUrl: string;
+            clientId: string;
+            scope: string;
+            headerPrefix: string;
+            clientSecretRef?: string | undefined;
+        } | {
+            type: "awsv4";
+            accessKeyId: string;
+            secretAccessKey: string;
+            sessionToken: string;
+            region: string;
+            service: string;
+        } | {
+            type: "oauth1";
+            token: string;
+            consumerKey: string;
+            consumerSecret: string;
+            tokenSecret: string;
+        } | {
+            type: "digest";
+            username: string;
+            password: string;
+            challengeHeader: string;
+        } | {
+            type: "ntlm";
+            username: string;
+            password: string;
+            domain: string;
+            workstation: string;
+        } | {
+            type: "hawk";
+            authId: string;
+            authKey: string;
+            algorithm: "sha256" | "sha1";
+        };
+        scripts: {
+            preRequest: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+            postResponse: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+        };
+        sortOrder: number;
+        version: number;
+        createdAt?: string | undefined;
+        updatedAt?: string | undefined;
     };
     previewCatalog(req: AuthedRequest, id: string): {
         requests: {
@@ -2189,6 +2218,7 @@ export declare class WorkspaceController {
             key: string;
             isSecret: boolean;
         }[];
+        tags: string[];
         collectionId: string;
         organisationId: string;
         name: string;
@@ -2196,8 +2226,12 @@ export declare class WorkspaceController {
         requestCount: number;
         publishedBy: string;
         publishedAt: string;
+        owner: string;
+        lifecycle: "draft" | "active" | "deprecated";
+        version: string;
     };
-    publishToCatalog(req: AuthedRequest, id: string): {
+    publishToCatalog(req: AuthedRequest, id: string, rawBody?: unknown): {
+        tags: string[];
         collectionId: string;
         organisationId: string;
         name: string;
@@ -2205,15 +2239,63 @@ export declare class WorkspaceController {
         requestCount: number;
         publishedBy: string;
         publishedAt: string;
+        owner: string;
+        lifecycle: "draft" | "active" | "deprecated";
+        version: string;
     };
     unpublishCatalog(req: AuthedRequest, id: string): {
         deleted: boolean;
+    };
+    listManagedSecrets(req: AuthedRequest, workspaceId: string): {
+        configured: boolean;
+        items: {
+            id: string;
+            name: string;
+            scope: string;
+            reference: string;
+            origins: string[];
+            version: number;
+            updatedAt: string;
+        }[];
+    };
+    saveManagedSecret(req: AuthedRequest, workspaceId: string, rawBody: unknown): {
+        saved: boolean;
+    };
+    deleteManagedSecret(req: AuthedRequest, workspaceId: string, id: string): {
+        deleted: boolean;
+    };
+    resolveManagedSecrets(req: AuthedRequest, workspaceId: string, rawBody: unknown): {
+        values: {
+            reference: string;
+            value: string;
+        }[];
     };
     syncExternalVault(req: AuthedRequest, workspaceId: string, rawBody: unknown): Promise<{
         provider: "hashicorp-kv2" | "aws-secrets-manager" | "azure-key-vault" | "gcp-secret-manager" | "custom-json";
         environmentId: string;
         syncedKeys: string[];
+        storedAsReferences: boolean;
     }>;
+    getDesignRules(req: AuthedRequest, id: string): {
+        rules: {
+            summarySeverity: "error" | "off" | "warning";
+            operationIdSeverity: "error" | "off" | "warning";
+            requireAuthentication: boolean;
+            requireTags: boolean;
+            requireHttps: boolean;
+            requiredResponses: string[];
+        };
+    };
+    saveDesignRules(req: AuthedRequest, id: string, rawBody: unknown): {
+        rules: {
+            summarySeverity: "error" | "off" | "warning";
+            operationIdSeverity: "error" | "off" | "warning";
+            requireAuthentication: boolean;
+            requireTags: boolean;
+            requireHttps: boolean;
+            requiredResponses: string[];
+        };
+    };
     listSpecs(req: AuthedRequest, workspaceId?: string): {
         items: {
             id: string;
@@ -2255,6 +2337,22 @@ export declare class WorkspaceController {
         format: "json" | "yaml";
     };
     reviewSpec(req: AuthedRequest, id: string, rawBody: unknown): {
+        baseline: {
+            kind: string;
+            version: number;
+            approvedBy: string;
+        } | {
+            kind: string;
+            version: number;
+            approvedBy?: undefined;
+        };
+        affectedRequests: {
+            id: string;
+            name: string;
+            method: string;
+            collectionId: string;
+            hasAssertions: boolean;
+        }[];
         comparable: boolean;
         changes: {
             endpoint: string;
@@ -2262,7 +2360,31 @@ export declare class WorkspaceController {
             attention: boolean;
             details: string[];
         }[];
+        governance: import("../engines/enterprise-connectors/schema-review.js").GovernanceRule[];
+        gate: {
+            passed: boolean;
+            attentionCount: number;
+            errorCount: number;
+        };
         message: string;
+    };
+    getSpecBaseline(req: AuthedRequest, id: string): {
+        baseline: {
+            id: string;
+            specId: string;
+            version: number;
+            content: string;
+            approvedBy: string;
+            approvedAt: string;
+        } | null;
+    };
+    approveSpecBaseline(req: AuthedRequest, id: string, rawBody: unknown): {
+        id: string;
+        specId: string;
+        version: number;
+        content: string;
+        approvedBy: string;
+        approvedAt: string;
     };
     syncSpecToCollection(req: AuthedRequest, id: string): {
         collection: {

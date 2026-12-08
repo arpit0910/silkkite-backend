@@ -79,6 +79,18 @@ export declare class ExecutionAndSyncController {
     }>;
     runCollectionEndpoint(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<CollectionRunSummary>;
     testAccessControl(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/security/access-control.js").AccessControlReport>;
+    testNegativeValidation(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<{
+        baselinePassed: boolean;
+        baselineStatusCode: number | null;
+        results: {
+            name: string;
+            statusCode: number | null;
+            outcome: "passed" | "failed" | "inconclusive";
+            message: string;
+        }[];
+        generatedCases: number;
+        message: string;
+    }>;
     loadTestCollection(req: AuthedRequest, collectionId: string, rawBody: unknown, response: Response): Promise<import("../engines/collection-runner/index.js").LoadTestSummary | {
         nodeMetrics: {
             runnerId: string;
@@ -356,6 +368,37 @@ export declare class ExecutionAndSyncController {
         summary: CollectionRunSummary;
         alertDispatched: boolean;
     }>;
+    monitorHistory(req: AuthedRequest, id: string, workspaceId: string): {
+        policy: {
+            runnerId: string | null;
+            runnerTokenRef: string | null;
+            failureThreshold: number;
+            cooldownMinutes: number;
+            notifyRecovery: boolean;
+            maintenanceUntil: string | null;
+        };
+        failures: number;
+        incidentOpen: boolean;
+        lastNotifiedAt: string | null;
+        items: {
+            id: number;
+            status: string;
+            totalMs: number;
+            failedRequests: number;
+            failedAssertions: number;
+            createdAt: string;
+        }[];
+    };
+    updateMonitorPolicy(req: AuthedRequest, id: string, workspaceId: string, rawBody: unknown): {
+        policy: {
+            runnerId: string | null;
+            runnerTokenRef: string | null;
+            failureThreshold: number;
+            cooldownMinutes: number;
+            notifyRecovery: boolean;
+            maintenanceUntil: string | null;
+        };
+    };
     deleteMonitor(req: AuthedRequest, id: string, workspaceId: string): {
         deleted: boolean;
     };

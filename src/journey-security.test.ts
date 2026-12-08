@@ -1,0 +1,143 @@
+import 'reflect-metadata';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { NestFactory } from '@nestjs/core';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import dns from 'node:dns';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { AppModule } from './app.module.js';
+import { ControlPlaneStore } from './storage/control-plane-store.js';
+import { signSessionToken } from './auth/session.js';
+import { WorkspaceSchema, CollectionSchema, RequestDefinitionSchema } from './contracts/index.js';
+import { SyncGateway } from './modules/sync.gateway.js';
+import { ProxyCaptureManager, verifySamlAssertionCertAndSig } from './engines/p9-enterprise/index.js';
+import { executionLookup, validateExecutionTarget } from './engines/request-engine/egress.js';
+const dir = mkdtempSync(join(tmpdir(), 'silkkite-journey-security-'));
+let store: ControlPlaneStore, base: string, close: () => Promise<void>;
+const tokens: Record<string, string> = {};
+const headers = (token: string) => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+const call = (token: string, path: string, method = 'GET', body?: unknown) => fetch(`${base}${path}`, { method, headers: headers(token), ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+beforeAll(async () => {
+  vi.stubEnv('SQLITE_DB_PATH', join(dir, 'db')); vi.stubEnv('NODE_ENV', 'test'); vi.stubEnv('AUTH_MODE', 'dev-oidc'); vi.stubEnv('REQUIRE_AUTH', 'true'); vi.stubEnv('MONITOR_SCHEDULER_ENABLED', 'false'); vi.stubEnv('BACKUP_ENABLED', 'false');
+  const app = await NestFactory.create(AppModule, { logger: false }); app.setGlobalPrefix('api/v1'); await app.listen(0, '127.0.0.1'); base = `${await app.getUrl()}/api/v1`; store = app.get(ControlPlaneStore); close = () => app.close();
+  for (const [id, role] of [['owner', 'OWNER'], ['admin', 'ADMIN'], ['removed', 'EDITOR'], ['demoted', 'EDITOR']] as const) {
+    const actor = { userId: id, email: `${id}@example.test`, displayName: id, organisationId: 'org-safe', role };
+    store.sqlite.createUser({ id, email: actor.email, displayName: id, passwordHash: 'unusable-test-hash', createdAt: new Date().toISOString() });
+    store.ensureOrg({ id: 'org-safe', name: 'Safe', slug: 'safe', createdAt: new Date().toISOString() }, actor); tokens[id] = signSessionToken(actor);
+  }
+  for (const id of ['w', 'w2']) store.sqlite.upsertWorkspace(WorkspaceSchema.parse({ id, organisationId: 'org-safe', projectId: 'p', name: id }));
+  store.sqlite.upsertWorkspace(WorkspaceSchema.parse({ id: 'foreign', organisationId: 'another-org', projectId: 'p2', name: 'Foreign' }));
+  store.sqlite.saveCollection(CollectionSchema.parse({ id: 'c', workspaceId: 'w', name: 'Safe' }));
+  store.sqlite.saveRequest(RequestDefinitionSchema.parse({ id: 'r', collectionId: 'c', workspaceId: 'w', name: 'Read', urlTemplate: 'https://example.test' }));
+});
+afterEach(() => { vi.restoreAllMocks(); });
+afterAll(async () => { await close?.(); rmSync(dir, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+it('keeps removed members out immediately and after storage restart', async () => {
+  const member = store.members.get('org-safe')!.find(item => item.userId === 'removed')!;
+  expect((await call(tokens.removed!, '/workspaces')).status).toBe(200);
+  expect((await call(tokens.owner!, `/organisations/org-safe/members/${member.id}`, 'DELETE')).status).toBe(200);
+  expect((await call(tokens.removed!, '/workspaces')).status).toBe(403);
+  expect(store.sqlite.listOrgMembers().some(item => item.userId === 'removed')).toBe(false);
+  const restarted = new ControlPlaneStore(join(dir, 'db')); try { expect(restarted.getMemberRole('org-safe', 'removed')).toBeNull(); } finally { restarted.onModuleDestroy(); }
+});
+it('persists role changes and protects the last owner and ownership from administrators', async () => {
+  const member = (id: string) => store.members.get('org-safe')!.find(item => item.userId === id)!;
+  expect((await call(tokens.owner!, `/organisations/org-safe/members/${member('demoted').id}`, 'PATCH', { role: 'VIEWER' })).status).toBe(200);
+  expect((await call(tokens.demoted!, '/collections', 'POST', { workspaceId: 'w', name: 'Denied' })).status).toBe(403);
+  const restarted = new ControlPlaneStore(join(dir, 'db')); try { expect(restarted.getMemberRole('org-safe', 'demoted')).toBe('VIEWER'); } finally { restarted.onModuleDestroy(); }
+  expect((await call(tokens.owner!, `/organisations/org-safe/members/${member('owner').id}`, 'DELETE')).status).toBe(409);
+  expect((await call(tokens.admin!, `/organisations/org-safe/members/${member('admin').id}`, 'PATCH', { role: 'OWNER' })).status).toBe(403);
+});
+it('enforces personal token scopes and prevents token/secret/team administration', async () => {
+  const created = await call(tokens.owner!, '/auth/tokens', 'POST', { name: 'Read only', scopes: ['collections:read'] }); expect(created.status).toBe(201);
+  const { token } = await created.json() as { token: string };
+  expect((await call(token, '/workspaces')).status).toBe(200);
+  for (const [path, method, body] of [['/collections/c/run', 'POST', {}], ['/auth/tokens', 'POST', { name: 'Escalate' }], ['/workspaces/w/vault/resolve', 'POST', { references: [], targetUrl: 'https://example.test' }], ['/organisations/org-safe/members', 'POST', { email: 'intruder@example.test', displayName: 'Intruder', role: 'OWNER' }]] as const) expect((await call(token, path, method, body)).status).toBe(403);
+  expect((await call(tokens.owner!, '/auth/tokens', 'POST', { name: 'Unknown', scopes: ['admin:*'] })).status).toBe(400);
+});
+it('rejects forged SAML assertions and refuses enabling incomplete SAML authentication', async () => {
+  const forged = '<Response><NameID>owner@example.test</NameID><X509Certificate>public-cert</X509Certificate></Response>';
+  expect(verifySamlAssertionCertAndSig(forged).verified).toBe(false);
+  expect(verifySamlAssertionCertAndSig(forged, 'public-cert').verified).toBe(false);
+  expect((await call('', '/auth/saml/acs/org-safe', 'POST', { SAMLResponse: Buffer.from(forged).toString('base64') })).status).toBe(403);
+  expect((await call(tokens.owner!, '/organisations/org-safe/sso-scim', 'PUT', { samlEnabled: true })).status).toBe(400);
+});
+it('denies cross-team presence and leaves the previous workspace subscription', async () => {
+  const gateway = new SyncGateway(store);
+  const client = { id: 'socket', data: {}, handshake: { auth: { token: tokens.owner }, headers: {} }, disconnect: vi.fn(), join: vi.fn(), leave: vi.fn() };
+  await gateway.handleConnection(client as never); expect((await gateway.handleSubscribe(client as never, { workspaceId: 'w' })).ok).toBe(true);
+  expect(gateway.handlePresenceFocus(client as never, { workspaceId: 'foreign', requestId: 'r' }).ok).toBe(false);
+  expect(gateway.handlePresenceFocus(client as never, { workspaceId: 'w', requestId: 'r' }).ok).toBe(true);
+  await gateway.handleSubscribe(client as never, { workspaceId: 'w2' }); expect(client.leave).toHaveBeenCalledWith('ws:w');
+  expect(gateway.handleTunnelRegister()).toEqual({ ok: false, code: 'LOCAL_AGENT_PAIRING_REQUIRED' });
+});
+it('blocks private DNS answers at connection lookup time, including IPv6 link-local aliases', async () => {
+  vi.stubEnv('ALLOW_LOCALHOST_EXECUTION', 'false'); vi.stubEnv('REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS', 'false');
+  vi.spyOn(dns, 'lookup').mockImplementation(((...args: unknown[]) => { const callback = args.at(-1) as (error: null, addresses: Array<{ address: string; family: number }>) => void; callback(null, [{ address: '127.0.0.1', family: 4 }]); }) as typeof dns.lookup);
+  const result = await new Promise<NodeJS.ErrnoException | null>(resolve => executionLookup('public.example.test', { all: true }, error => resolve(error)));
+  expect(result?.code).toBe('SSRF_BLOCKED_DNS');
+  for (const ip of ['fe90::1', 'ff02::1', '224.0.0.1']) await expect(validateExecutionTarget(new URL(`http://${ip.includes(':') ? `[${ip}]` : ip}/`))).rejects.toMatchObject({ category: 'policy_blocked' });
+});
+it('applies egress checks to capture traffic and rejects upstream redirects and browser requests', async () => {
+  const servers: Server[] = []; let hits = 0;
+  const listen = async (server: Server) => { servers.push(server); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); return `http://127.0.0.1:${(server.address() as AddressInfo).port}`; };
+  const manager = new ProxyCaptureManager(); const capture = await manager.startSession('w');
+  try {
+    const target = await listen(createServer((_req, res) => { hits++; res.end('OK'); }));
+    vi.stubEnv('ALLOW_LOCALHOST_EXECUTION', 'false'); vi.stubEnv('REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS', 'false');
+    expect((await fetch(`http://127.0.0.1:${capture.port}`, { headers: { 'X-SilkKite-Target': target } })).status).toBe(502); expect(hits).toBe(0);
+    vi.stubEnv('ALLOW_LOCALHOST_EXECUTION', 'true');
+    const redirect = await listen(createServer((_req, res) => res.writeHead(302, { Location: target }).end()));
+    expect((await fetch(`http://127.0.0.1:${capture.port}`, { headers: { 'X-SilkKite-Target': redirect } })).status).toBe(502); expect(hits).toBe(0);
+    expect((await fetch(`http://127.0.0.1:${capture.port}`, { headers: { 'X-SilkKite-Target': target, Origin: 'https://untrusted.example' } })).status).toBe(403); expect(hits).toBe(0);
+    expect((await fetch(`http://127.0.0.1:${capture.port}`, { headers: { 'X-SilkKite-Target': target } })).status).toBe(200); expect(hits).toBe(1);
+  } finally { await manager.stopSession(capture.id); for (const server of servers) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); } }
+});
+
+it('persists SCIM deactivation and prevents SCIM ownership escalation or owner removal', async () => {
+  const configured = await call(tokens.owner!, '/organisations/org-safe/sso-scim', 'PUT', { samlEnabled: false, scimEnabled: true, rotateScimToken: true });
+  const { scimBearerToken } = await configured.json() as { scimBearerToken: string };
+  const create = await call(scimBearerToken, '/scim/v2/Users', 'POST', { userName: 'provisioned@example.test', displayName: 'Provisioned' }); expect(create.status).toBe(201);
+  const { id } = await create.json() as { id: string };
+  expect((await call(scimBearerToken, `/scim/v2/Users/${id}`, 'PATCH', { active: false })).status).toBe(200);
+  expect(store.sqlite.findOrgMemberRole('org-safe', id)).toBeNull();
+  expect((await call(scimBearerToken, '/scim/v2/Users', 'POST', { userName: 'escalate@example.test', roles: [{ value: 'OWNER' }] })).status).toBe(403);
+  expect((await call(scimBearerToken, '/scim/v2/Users/owner', 'DELETE')).status).toBe(403);
+});
+
+it('rechecks membership before sending sync hints to already connected sockets', async () => {
+  const gateway = new SyncGateway(store);
+  const makeSocket = (userId: string) => ({ data: { authUser: { userId, organisationId: 'org-safe', email: `${userId}@example.test`, displayName: userId, role: 'EDITOR' } }, emit: vi.fn(), disconnect: vi.fn() });
+  const owner = makeSocket('owner'), removed = makeSocket('removed');
+  gateway.server = { in: () => ({ fetchSockets: async () => [owner, removed] }) } as never;
+  gateway.onModuleInit(); store.appendSyncEvent({ organisationId: 'org-safe', workspaceId: 'w', entityType: 'request', entityId: 'r', action: 'update', revision: 2, payload: {}, idempotencyKey: 'security-fanout', actorId: 'owner' });
+  await vi.waitFor(() => expect(owner.emit).toHaveBeenCalledWith('sync:hint', expect.objectContaining({ workspaceId: 'w' })));
+  expect(removed.disconnect).toHaveBeenCalledWith(true); expect(removed.emit).not.toHaveBeenCalled();
+});
+
+it('contains legacy SAML sessions and tokens once while preserving account data and IdP settings', () => {
+  const isolatedPath = join(dir, 'legacy-saml-db');
+  const legacy = new ControlPlaneStore(isolatedPath);
+  try {
+    legacy.ensureOrg({ id: 'legacy-org', name: 'Legacy', slug: 'legacy', createdAt: new Date().toISOString() }, { userId: 'legacy-user', email: 'legacy@example.test', displayName: 'Legacy' });
+    legacy.sqlite.setActiveSession('legacy-user', 'saml-session', 'saml-sso');
+    legacy.sqlite.createPersonalAccessToken({ id: 'legacy-pat', userId: 'legacy-user', organisationId: 'legacy-org', name: 'Legacy', tokenPrefix: 'pp_pat_', tokenHash: 'legacy-hash', scopes: ['collections:read'], expiresAt: null, createdAt: new Date().toISOString() });
+    legacy.sqlite.upsertOrgSsoScim('legacy-org', { samlEnabled: true, idpCertPem: 'preserved-certificate', scimEnabled: true });
+  } finally { legacy.onModuleDestroy(); }
+  const fixed = new ControlPlaneStore(isolatedPath);
+  try {
+    expect(fixed.sqlite.getOrgSsoScim('legacy-org')).toMatchObject({ samlEnabled: false, idpCertPem: 'preserved-certificate', scimEnabled: true });
+    expect(fixed.sqlite.getActiveSession('legacy-user')).toBeNull(); expect(fixed.sqlite.findValidPersonalAccessTokenByHash('legacy-hash', new Date().toISOString())).toBeNull();
+    expect(fixed.getMemberRole('legacy-org', 'legacy-user')).toBe('OWNER');
+    fixed.sqlite.setActiveSession('legacy-user', 'new-password-session', 'password');
+    const again = new ControlPlaneStore(isolatedPath); try { expect(again.sqlite.getActiveSession('legacy-user')?.sessionId).toBe('new-password-session'); } finally { again.onModuleDestroy(); }
+  } finally { fixed.onModuleDestroy(); }
+});
+
+it('enforces session revocation even if the old single-device opt-out is set', async () => {
+  vi.stubEnv('SINGLE_DEVICE_SESSION', 'false');
+  const token = signSessionToken({ userId: 'owner', email: 'owner@example.test', displayName: 'Owner', organisationId: 'org-safe', role: 'OWNER', sid: 'revoked-session' });
+  expect((await call(token, '/workspaces')).status).toBe(401);
+});

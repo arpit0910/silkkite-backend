@@ -1,0 +1,14 @@
+import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+const output = resolve('../silkkite-frontend/public/downloads');
+await mkdir(output, { recursive: true });
+const result = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', output], { encoding: 'utf8' });
+if (result.status !== 0) throw new Error('Build the backend and run npm pack successfully before packaging the local agent.');
+const [{ filename }] = JSON.parse(result.stdout);
+const archive = resolve(output, 'silkkite-local-agent.tgz');
+if (filename !== 'silkkite-local-agent.tgz') await rename(resolve(output, filename), archive);
+const digest = createHash('sha256').update(await readFile(archive)).digest('hex');
+await writeFile(resolve(output, 'silkkite-local-agent.sha256'), `${digest}  silkkite-local-agent.tgz\n`);
+console.log('Prepared portable local agent package and SHA-256 checksum. Node.js and npm are required on the target computer. This archive is not a signed native installer.');

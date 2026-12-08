@@ -9,6 +9,8 @@ export const AccessControlInputSchema = z.object({
         token: z.string().trim().max(8192).regex(/^[A-Za-z0-9._~+/-]*=*$/, 'Enter a bearer token without its prefix').default(''),
         tokenVariable: z.string().trim().min(1).max(200).optional(),
         expected: z.enum(['allow', 'deny']),
+        pathVariables: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,49}$/), z.string().max(200)).refine(value => Object.keys(value).length <= 10).optional(),
+        expectedJson: z.object({ path: z.string().regex(/^[A-Za-z0-9_.[\]-]{1,200}$/).refine(value => !value.replaceAll('[', '.').replaceAll(']', '').split('.').some(part => ['__proto__', 'constructor', 'prototype'].includes(part))), equals: z.union([z.string().max(1000), z.number(), z.boolean(), z.null()]) }).optional(),
     })).min(2).max(6).superRefine((identities, ctx) => {
         if (!identities.some((i) => i.expected === 'allow' && (i.token || i.tokenVariable))) {
             ctx.addIssue({ code: 'custom', message: 'Add a bearer identity expected to have access.' });
@@ -31,7 +33,7 @@ export function resolveAccessIdentities(identities, scopes) {
         const token = variables.get(identity.tokenVariable)?.trim();
         if (!token || !/^[A-Za-z0-9._~+/-]+=*$/.test(token))
             throw new Error(`Configure a valid bearer token for variable "${identity.tokenVariable}" in the selected environment or collection.`);
-        return { name: identity.name, expected: identity.expected, token };
+        return { ...identity, token, tokenVariable: undefined };
     });
 }
 /** Bearer-only GET checks. Do not inherit credentials or return response bodies. */
@@ -42,11 +44,17 @@ export async function runAccessControlChecks(params) {
     for (const identity of ordered) {
         if (params.signal.aborted)
             break;
+        let urlTemplate = params.request.urlTemplate;
+        for (const [name, value] of Object.entries(identity.pathVariables ?? {})) {
+            const prefix = urlTemplate.match(/^(https?:\/\/[^/]+|\{\{[^}]+\}\})/)?.[0] || '';
+            const [path, ...query] = urlTemplate.slice(prefix.length).split('?');
+            urlTemplate = prefix + path.split('/').map(segment => segment === `{${name}}` || segment === `:${name}` ? encodeURIComponent(value) : segment).join('/') + (query.length ? `?${query.join('?')}` : '');
+        }
         const result = await prepareAndExecuteHttpRequest({
             runId: `security-${crypto.randomUUID()}`,
             executionMode: 'backend-runner',
             request: {
-                ...params.request,
+                ...params.request, urlTemplate,
                 headers: [{ id: 'security-accept', key: 'Accept', value: 'application/json', enabled: true }],
                 auth: identity.token ? { type: 'bearer', token: identity.token, prefix: 'Bearer' } : { type: 'none' },
                 body: { mode: 'none' },
@@ -75,9 +83,26 @@ export async function runAccessControlChecks(params) {
             : 'No access decision established. Check the endpoint, identity and server health.';
         if (identity.expected === 'allow') {
             if (allowed) {
-                baselinePassed = true;
-                outcome = 'passed';
-                message = 'Expected access returned a 2xx response.';
+                let matches = true;
+                if (identity.expectedJson) {
+                    try {
+                        let value = JSON.parse(result.bodyText || 'null');
+                        for (const part of identity.expectedJson.path.replace(/\[(\d+)\]/g, '.$1').split('.')) {
+                            if (!value || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, part)) {
+                                value = undefined;
+                                break;
+                            }
+                            value = value[part];
+                        }
+                        matches = value === identity.expectedJson.equals;
+                    }
+                    catch {
+                        matches = false;
+                    }
+                }
+                baselinePassed ||= matches;
+                outcome = matches ? 'passed' : 'failed';
+                message = matches ? identity.expectedJson ? 'Expected access and ownership assertion passed.' : 'Expected access returned a 2xx response.' : 'Access succeeded but the ownership/content assertion failed. Review resource and tenant isolation.';
             }
             else if (denied) {
                 outcome = 'failed';

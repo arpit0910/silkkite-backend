@@ -1,3 +1,5 @@
+import { Agent, setGlobalDispatcher } from 'undici';
+import { executionLookup } from './engines/request-engine/egress.js';
 import { DiagnosticsService } from './services/diagnostics.service.js';
 import { validateProductionSecurityConfig } from './auth/security-config.js';
 import 'reflect-metadata';
@@ -19,10 +21,14 @@ async function bootstrap() {
       process.env.REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS = 'true';
     }
   }
+  setGlobalDispatcher(new Agent({ connect: { lookup: executionLookup } }));
   const app = await NestFactory.create(AppModule, { bodyParser: false });
   app.enableShutdownHooks();
   const httpAdapter = app.getHttpAdapter().getInstance() as express.Express;
   httpAdapter.disable('x-powered-by');
+  const proxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0);
+  if (!Number.isInteger(proxyHops) || proxyHops < 0 || proxyHops > 5) throw new Error('TRUST_PROXY_HOPS must be an integer from 0 to 5.');
+  httpAdapter.set('trust proxy', proxyHops);
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
   app.setGlobalPrefix('api/v1');
@@ -64,7 +70,6 @@ async function bootstrap() {
     app.use((req: Request, res: Response, next: NextFunction) => {
       const now = Date.now();
       const ip =
-        (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
         req.ip ||
         req.socket.remoteAddress ||
         'unknown';

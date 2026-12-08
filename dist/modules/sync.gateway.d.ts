@@ -8,6 +8,7 @@ interface AuthedSocket extends Socket {
         authUser?: AuthSessionUser;
         workspaceId?: string;
         tunnelToken?: string;
+        authExpiresAt?: number;
     };
 }
 export declare class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit {
@@ -15,10 +16,10 @@ export declare class SyncGateway implements OnGatewayConnection, OnGatewayDiscon
     server: Server;
     private readonly presenceByWorkspace;
     private readonly tunnelSocketsByToken;
-    private readonly pendingTunnelRequests;
     constructor(store: ControlPlaneStore);
     onModuleInit(): void;
     handleConnection(client: AuthedSocket): Promise<void>;
+    private activeUser;
     handleSubscribe(client: AuthedSocket, payload: {
         workspaceId?: string;
     }): Promise<{
@@ -31,6 +32,7 @@ export declare class SyncGateway implements OnGatewayConnection, OnGatewayDiscon
         code?: undefined;
     }>;
     handleDisconnect(client: AuthedSocket): void;
+    private emitWorkspace;
     private broadcastPresence;
     handlePresenceFocus(client: AuthedSocket, payload: {
         workspaceId?: string;
@@ -38,29 +40,13 @@ export declare class SyncGateway implements OnGatewayConnection, OnGatewayDiscon
     }): {
         ok: boolean;
     };
-    handleTunnelRegister(client: AuthedSocket, payload: {
-        token?: string;
-    }): {
+    handleTunnelRegister(): {
         ok: boolean;
+        code: string;
     };
-    handleTunnelResponse(payload: {
-        requestId: string;
-        statusCode: number;
-        headers?: Record<string, string>;
-        bodyText?: string;
-        error?: string;
-    }): {
+    handleTunnelResponse(): {
         ok: boolean;
+        code: string;
     };
-    forwardViaTunnel(token: string, req: {
-        method: string;
-        url: string;
-        headers?: Record<string, string>;
-        body?: string;
-    }): Promise<{
-        statusCode: number;
-        headers: Record<string, string>;
-        bodyText: string;
-    }>;
 }
 export {};

@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 // Deliberately exclude URLs, messages, headers, bodies and credential values.
 export const AiDiagnosticsSchema = z.object({
+  previousSuccess: z.object({ statusCode: z.number().int().min(200).max(299), totalMs: z.number().min(0).max(86400000), byteCount: z.number().int().min(0).max(1000000000), executionMode: z.enum(['backend-runner', 'browser-direct', 'local-agent', 'remote-runner', 'cli']) }).optional(),
   method: z.string().regex(/^[A-Z]{1,20}$/),
   executionMode: z.enum(['backend-runner', 'browser-direct', 'local-agent', 'remote-runner', 'cli']),
   statusCode: z.number().int().min(100).max(599).nullable(),
@@ -63,5 +64,6 @@ export function diagnoseRequest(context?: AiDiagnostics): string {
     cause = context.statusCode && context.statusCode < 400 ? 'The API returned a successful HTTP response; no failed assertion was reported.' : 'The available measurements do not identify one cause.';
     steps = ['Review the response and technical details locally.', 'Describe the expected behavior and observed failure for a configured model to analyze.'];
   }
-  return `## Evidence\n${evidence}\n\n## Assessment\n${cause}\n\n## Next steps\n${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}\n\nBased on diagnostic metadata only. These checks do not inspect your API logs, response body, or credentials.`;
+  const comparison = context.previousSuccess ? `\n\n## Previous successful run\nHTTP ${context.previousSuccess.statusCode} via ${context.previousSuccess.executionMode}; ${Math.round(context.previousSuccess.totalMs)} ms; ${context.previousSuccess.byteCount} bytes. Current duration difference: ${Math.round(context.totalMs - context.previousSuccess.totalMs)} ms. ${context.statusCode !== context.previousSuccess.statusCode ? 'The HTTP status differs from the successful baseline.' : 'The HTTP status matches the successful baseline.'} Compare server logs and the request configuration before attributing the failure. Measurements alone do not establish a cause.` : '';
+  return `## Evidence\n${evidence}\n\n## Assessment\n${cause}\n\n## Next steps\n${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}${comparison}\n\nBased on diagnostic metadata only. These checks do not inspect your API logs, response body, or credentials.`;
 }

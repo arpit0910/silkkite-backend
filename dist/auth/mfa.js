@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 export function generateMfaSecret() { return Array.from(randomBytes(32), byte => alphabet[byte & 31]).join(''); }
 function decode(secret) { let bits = ''; for (const char of secret) {
@@ -22,10 +22,6 @@ export function matchTotpStep(secret, code, time = Date.now()) {
             return Math.floor(time / 30_000) + shift;
     return null;
 }
-function encryptionKey() { const key = process.env.MASTER_KEY_ENCRYPTION_KEY; if (!key)
-    throw new Error('Configure MASTER_KEY_ENCRYPTION_KEY for MFA.'); return createHash('sha256').update(key).digest(); }
-export function sealMfa(secret, userId) { const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', encryptionKey(), iv); cipher.setAAD(Buffer.from(userId)); const data = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]); return [iv, cipher.getAuthTag(), data].map(value => value.toString('base64url')).join('.'); }
-export function openMfa(sealed, userId) { const [iv, tag, data] = sealed.split('.'); if (!iv || !tag || !data)
-    throw new Error('Invalid MFA configuration'); const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), Buffer.from(iv, 'base64url')); decipher.setAAD(Buffer.from(userId)); decipher.setAuthTag(Buffer.from(tag, 'base64url')); return Buffer.concat([decipher.update(Buffer.from(data, 'base64url')), decipher.final()]).toString('utf8'); }
+export { sealSecret as sealMfa, openSecret as openMfa } from './encryption.js';
 export const recoveryDigest = (code) => createHash('sha256').update(code.toUpperCase().replace(/-/g, '')).digest('hex');
 //# sourceMappingURL=mfa.js.map

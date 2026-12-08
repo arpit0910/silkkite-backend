@@ -1004,11 +1004,11 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
             body: JSON.stringify({ targetCollectionId: tree1.items[0].id, title: 'Sync endpoints' }),
         }).then((r) => r.json());
         expect(prCreated.status).toBe('open');
-        const prMerged = await fetch(`${apiBaseUrl}/pull-requests/${prCreated.id}/merge`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${user1.accessToken}` },
-        }).then((r) => r.json());
-        expect(prMerged.status).toBe('merged');
+        const unapprovedMerge = await fetch(`${apiBaseUrl}/pull-requests/${prCreated.id}/merge`, {
+            method: 'POST', headers: { Authorization: `Bearer ${user1.accessToken}` },
+        });
+        expect(unapprovedMerge.status).toBe(409);
+        expect((await unapprovedMerge.json()).code).toBe('REVIEW_APPROVAL_REQUIRED');
         // P7-09: Stateful mock + mock logs
         const mockPost = await fetch(`${apiBaseUrl}/mock/${ws1.items[0].id}/orders?__stateful=true`, {
             method: 'POST',
@@ -1219,7 +1219,7 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
         const ssoCfg = await fetch(`${apiBaseUrl}/organisations/${orgId}/sso-scim`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminRes.accessToken}` },
-            body: JSON.stringify({ samlEnabled: true, scimEnabled: true, rotateScimToken: true }),
+            body: JSON.stringify({ samlEnabled: false, scimEnabled: true, rotateScimToken: true }),
         }).then((r) => r.json());
         expect(ssoCfg.scimBearerToken).toContain('sk_scim_');
         const scimUser = await fetch(`${apiBaseUrl}/scim/v2/Users`, {

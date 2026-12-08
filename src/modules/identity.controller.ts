@@ -37,7 +37,6 @@ import {
   refreshOAuth2Token,
 } from '../engines/auth-engine/oauth2.js';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
-import { verifySamlAssertionCertAndSig } from '../engines/p9-enterprise/index.js';
 
 const DevLoginSchema = z.object({
   email: z.string().email(),
@@ -190,6 +189,7 @@ export class IdentityController {
           createdAt: new Date().toISOString(),
         });
         this.store.members.set(orgId, list);
+        this.store.sqlite.upsertOrgMember(list[list.length - 1]!);
       }
     }
 
@@ -483,7 +483,7 @@ export class IdentityController {
     const input = z
       .object({
         name: z.string().min(1).max(120),
-        scopes: z.array(z.string().min(1)).default(['runs:execute', 'collections:read']),
+        scopes: z.array(z.enum(['runs:execute', 'collections:read'])).min(1).max(2).default(['runs:execute', 'collections:read']),
         expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
       })
       .parse(rawBody ?? {});
@@ -774,11 +774,8 @@ export class IdentityController {
 
   private findUserMemberships(userId: string, email: string): Array<{ organisationId: string; role: Role }> {
     const matches: Array<{ organisationId: string; role: Role }> = [];
-    const lowerEmail = email.toLowerCase();
-    for (const [orgId, list] of this.store.members.entries()) {
-      const m = list.find((item) => item.userId === userId || item.email.toLowerCase() === lowerEmail);
-      if (m) matches.push({ organisationId: orgId, role: m.role });
-    }
+    void email;
+    for (const member of this.store.sqlite.listOrgMembers()) if (member.userId === userId) matches.push({ organisationId: member.organisationId, role: RoleSchema.parse(member.role) });
     return matches;
   }
 
@@ -791,12 +788,14 @@ export class IdentityController {
   @Post('organisations/:id/members')
   @RequireRole('ADMIN')
   addMember(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
-    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
     const input = AddMemberSchema.parse(rawBody);
-    const userId = `user-${Buffer.from(input.email).toString('hex').slice(0, 12)}`;
+    const userId = this.store.sqlite.findUserByEmail(input.email)?.id ?? `user-${Buffer.from(input.email).toString('hex').slice(0, 12)}`;
     const list = this.store.members.get(id) ?? [];
     const existing = list.find((m) => m.userId === userId);
+    this.assertMemberChange(req, id, existing, input.role);
     if (existing) {
+      this.store.sqlite.upsertOrgMember({ ...existing, role: input.role });
       existing.role = input.role;
       return existing;
     }
@@ -831,11 +830,13 @@ export class IdentityController {
     @Param('memberId') memberId: string,
     @Body() rawBody: unknown,
   ) {
-    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
     const role = RoleSchema.parse((rawBody as { role?: unknown })?.role);
     const list = this.store.members.get(id) ?? [];
     const found = list.find((m) => m.id === memberId);
     if (!found) return { updated: false };
+    this.assertMemberChange(req, id, found, role);
+    this.store.sqlite.upsertOrgMember({ ...found, role });
     found.role = role;
     return found;
   }
@@ -843,16 +844,25 @@ export class IdentityController {
   @Delete('organisations/:id/members/:memberId')
   @RequireRole('ADMIN')
   removeMember(@Req() req: AuthedRequest, @Param('id') id: string, @Param('memberId') memberId: string) {
-    if (id !== req.authUser.organisationId) throw new Error('Cross-tenant membership modification denied');
+    if (id !== req.authUser.organisationId) throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
     const list = this.store.members.get(id) ?? [];
+    const found = list.find(member => member.id === memberId);
+    if (!found) return { deleted: false };
+    this.assertMemberChange(req, id, found, null);
+    this.store.sqlite.deleteOrgMember(id, memberId);
     this.store.members.set(id, list.filter((m) => m.id !== memberId));
     return { deleted: true };
+  }
+
+  private assertMemberChange(req: AuthedRequest, organisationId: string, member: { userId: string; role: Role } | undefined, nextRole: Role | null) {
+    if ((member?.role === 'OWNER' || nextRole === 'OWNER') && req.authUser.role !== 'OWNER') throw new ForbiddenException({ code: 'OWNER_REQUIRED', message: 'Only a team owner can manage ownership.' });
+    if (member?.role === 'OWNER' && nextRole !== 'OWNER' && (this.store.members.get(organisationId) ?? []).filter(item => item.role === 'OWNER').length <= 1) throw new ConflictException({ code: 'LAST_OWNER_REQUIRED', message: 'Add another owner before removing or changing the last owner.' });
   }
 
   @Get('audit')
   @RequireRole('ADMIN')
   listAudit(@Req() req: AuthedRequest) {
-    return { items: this.store.auditLogs.filter((a) => a.organisationId === req.authUser.organisationId) };
+    return { items: this.store.sqlite.listOrganisationAudit(req.authUser.organisationId) };
   }
 
   // --- P8-04: SAML 2.0 SSO & SCIM 2.0 Directory Provisioning ---
@@ -864,7 +874,7 @@ export class IdentityController {
     }
     const existing = this.store.sqlite.getOrgSsoScim(id) ?? {};
     return {
-      samlEnabled: Boolean(existing.samlEnabled),
+      samlEnabled: false,
       idpEntityId: String(existing.idpEntityId ?? ''),
       idpSsoUrl: String(existing.idpSsoUrl ?? ''),
       idpCertPem: String(existing.idpCertPem ?? ''),
@@ -902,6 +912,7 @@ export class IdentityController {
         rotateScimToken: z.boolean().optional(),
       })
       .parse(rawBody);
+    if (body.samlEnabled) throw new BadRequestException({ code: 'SAML_UNAVAILABLE', message: 'SAML sign-in is unavailable. Keep it disabled and use email/password or OIDC.' });
     const prev = this.store.sqlite.getOrgSsoScim(id) ?? {};
     let scimBearerToken = typeof prev.scimBearerToken === 'string' ? prev.scimBearerToken : '';
     if ((body.scimEnabled && !scimBearerToken) || body.rotateScimToken) {
@@ -951,7 +962,7 @@ export class IdentityController {
     const cfg = this.store.sqlite.getOrgSsoScim(orgId);
     return {
       orgId,
-      samlEnabled: Boolean(cfg?.samlEnabled),
+      samlEnabled: false,
       idpSsoUrl: String(cfg?.idpSsoUrl ?? ''),
       acsUrl: `/api/v1/auth/saml/acs/${orgId}`,
       metadataUrl: `/api/v1/auth/saml/metadata/${orgId}`,
@@ -960,100 +971,8 @@ export class IdentityController {
 
   @Public()
   @Post('auth/saml/acs/:orgId')
-  async handleSamlAcs(@Param('orgId') orgId: string, @Body() rawBody: unknown) {
-    const cfg = this.store.sqlite.getOrgSsoScim(orgId);
-    if (!cfg || !cfg.samlEnabled) {
-      throw new UnauthorizedException({ code: 'SAML_DISABLED', message: 'SAML 2.0 SSO is not enabled for this organisation' });
-    }
-    const body = z
-      .object({
-        SAMLResponse: z.string().min(1),
-        RelayState: z.string().optional(),
-      })
-      .parse(rawBody);
-    const decodedXml = Buffer.from(body.SAMLResponse, 'base64').toString('utf8');
-    const sigCheck = verifySamlAssertionCertAndSig(decodedXml, cfg.idpCertPem ? String(cfg.idpCertPem) : undefined);
-    if (!sigCheck.verified) {
-      throw new UnauthorizedException({
-        code: 'INVALID_SAML_SIGNATURE',
-        message: sigCheck.reason ?? 'SAML signature/certificate verification failed',
-      });
-    }
-    const nameIdMatch =
-      decodedXml.match(/<(?:\w+:)?NameID[^>]*>([^<]+)<\/(?:\w+:)?NameID>/i) ??
-      decodedXml.match(/email["']?\s*[:=]\s*["']([^"']+@[^"']+)/i);
-    const email = nameIdMatch?.[1]?.trim().toLowerCase();
-    if (!email || !email.includes('@')) {
-      throw new BadRequestException({ code: 'INVALID_SAML_ASSERTION', message: 'SAMLResponse missing valid NameID email' });
-    }
-    const displayNameMatch = decodedXml.match(/Name="displayName"[^>]*>\s*<(?:\w+:)?AttributeValue[^>]*>([^<]+)</i);
-    const displayName = displayNameMatch?.[1]?.trim() || email.split('@')[0]!;
-    const groupMatches = [...decodedXml.matchAll(/Name="groups"[^>]*>[\s\S]*?<(?:\w+:)?AttributeValue[^>]*>([^<]+)</gi)].map(
-      (m) => m[1]!.trim(),
-    );
-    const groupMap = (cfg.groupRoleMap as Record<string, Role> | undefined) ?? {};
-    let resolvedRole: Role = (cfg.defaultRole as Role | undefined) ?? 'VIEWER';
-    for (const g of groupMatches) {
-      if (groupMap[g]) {
-        resolvedRole = groupMap[g]!;
-        break;
-      }
-    }
-
-    let user = this.store.sqlite.findUserByEmail(email);
-    if (!user) {
-      user = {
-        id: newId('usr'),
-        email,
-        displayName,
-        passwordHash: hashPassword(randomBytes(24).toString('hex')),
-        createdAt: new Date().toISOString(),
-      };
-      this.store.sqlite.createUser(user);
-    }
-    const org = this.store.organisations.get(orgId);
-    if (!org) throw new NotFoundException({ code: 'ORG_NOT_FOUND', message: 'Organisation not found' });
-    const list = this.store.members.get(orgId) ?? [];
-    const existingMember = list.find((m) => m.userId === user.id || m.email.toLowerCase() === email);
-    if (existingMember) {
-      existingMember.role = resolvedRole;
-      this.store.sqlite.upsertOrgMember(existingMember);
-    } else {
-      const mem = {
-        id: newId('mem'),
-        organisationId: orgId,
-        userId: user.id,
-        email,
-        displayName: user.displayName,
-        role: resolvedRole,
-        createdAt: new Date().toISOString(),
-      };
-      list.push(mem);
-      this.store.members.set(orgId, list);
-      this.store.sqlite.upsertOrgMember(mem);
-    }
-
-    const sid = newId('ses');
-    this.store.sqlite.setActiveSession(user.id, sid, 'saml-sso');
-    const token = await signSessionToken({
-      userId: user.id,
-      email: user.email,
-      displayName: user.displayName,
-      organisationId: orgId,
-      role: resolvedRole,
-      sid,
-    });
-    return {
-      token,
-      user: {
-        id: user.id,
-        email: user.email,
-        displayName: user.displayName,
-        organisationId: orgId,
-        role: resolvedRole,
-      },
-      relayState: body.RelayState,
-    };
+  handleSamlAcs() {
+    throw new ForbiddenException({ code: 'SAML_UNAVAILABLE', message: 'SAML sign-in is unavailable pending a complete assertion verifier. Sign in with email and password, or contact your administrator about OIDC.' });
   }
 
   private resolveScimOrg(authorizationHeader?: string): string {
@@ -1088,6 +1007,10 @@ export class IdentityController {
     };
   }
 
+  private assertScimMemberChange(member: { role: Role } | undefined, nextRole: Role | null) {
+    if (member?.role === 'OWNER' || nextRole === 'OWNER') throw new ForbiddenException({ code: 'SCIM_OWNER_PROTECTED', message: 'Manage team ownership through authenticated team settings. SCIM cannot grant, change or remove owners.' });
+  }
+
   @Public()
   @Post('scim/v2/Users')
   scimCreateUser(@Headers('authorization') authHeader: string | undefined, @Body() rawBody: unknown) {
@@ -1103,6 +1026,7 @@ export class IdentityController {
     const email = body.userName.toLowerCase();
     const displayName = body.displayName || email.split('@')[0]!;
     const role: Role = body.roles?.[0]?.value ?? 'VIEWER';
+    this.assertScimMemberChange(undefined, role);
     let user = this.store.sqlite.findUserByEmail(email);
     if (!user) {
       user = {
@@ -1116,6 +1040,8 @@ export class IdentityController {
     }
     const list = this.store.members.get(orgId) ?? [];
     let member = list.find((m) => m.userId === user.id);
+    this.assertScimMemberChange(member, role);
+    if (!body.active) { if (member) this.store.sqlite.deleteOrgMember(orgId, member.id); this.store.members.set(orgId, list.filter(item => item.userId !== user.id)); return { id: user.id, userName: email, active: false }; }
     if (!member) {
       member = {
         id: newId('mem'),
@@ -1154,8 +1080,10 @@ export class IdentityController {
     const list = this.store.members.get(orgId) ?? [];
     const member = list.find((m) => m.userId === userId);
     if (!member) throw new NotFoundException({ code: 'SCIM_USER_NOT_FOUND', message: 'SCIM user not found' });
-    const body = rawBody as { displayName?: string; active?: boolean; roles?: Array<{ value: Role }> };
+    const body = z.object({ displayName: z.string().min(1).max(120).optional(), active: z.boolean().optional(), roles: z.array(z.object({ value: RoleSchema })).max(5).optional() }).parse(rawBody);
+    this.assertScimMemberChange(member, body.active === false ? null : body.roles?.[0]?.value ?? member.role);
     if (body.active === false) {
+      this.store.sqlite.deleteOrgMember(orgId, member.id);
       this.store.members.set(orgId, list.filter((m) => m.userId !== userId));
       return { id: userId, active: false };
     }
@@ -1177,6 +1105,9 @@ export class IdentityController {
   scimDeleteUser(@Headers('authorization') authHeader: string | undefined, @Param('id') userId: string) {
     const orgId = this.resolveScimOrg(authHeader);
     const list = this.store.members.get(orgId) ?? [];
+    const member = list.find(item => item.userId === userId);
+    this.assertScimMemberChange(member, null);
+    if (member) this.store.sqlite.deleteOrgMember(orgId, member.id);
     this.store.members.set(orgId, list.filter((m) => m.userId !== userId));
     return { deleted: true };
   }
@@ -1211,6 +1142,8 @@ export class IdentityController {
       })
       .parse(rawBody);
     const memberUserIds = body.members.map((m) => m.value);
+    this.assertScimMemberChange(undefined, body.role);
+    for (const member of this.store.members.get(orgId) ?? []) if (memberUserIds.includes(member.userId)) this.assertScimMemberChange(member, body.role);
     const group = this.store.sqlite.upsertScimGroup({
       id: newId('scimgrp'),
       organisationId: orgId,

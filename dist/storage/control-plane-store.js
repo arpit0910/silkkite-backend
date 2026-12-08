@@ -25,7 +25,10 @@ let ControlPlaneStore = class ControlPlaneStore {
     constructor(dbPath) {
         const resolvedPath = dbPath ?? process.env.SQLITE_DB_PATH ?? './.postpecker-data/postpecker.sqlite';
         this.sqlite = new SqliteStorage(resolvedPath);
+        const contained = this.sqlite.containLegacySamlAuthentication();
         this.bootstrapDefaultTenant();
+        for (const organisationId of contained)
+            this.recordAudit({ organisationId, actorId: 'system', action: 'auth.saml.contained', resourceType: 'organisation', resourceId: organisationId, metadata: {} });
     }
     onModuleDestroy() {
         this.sqlite.close();
@@ -117,8 +120,13 @@ let ControlPlaneStore = class ControlPlaneStore {
         }
     }
     getMemberRole(organisationId, userId) {
-        const list = this.members.get(organisationId) ?? [];
-        return list.find((m) => m.userId === userId)?.role ?? null;
+        const persisted = this.sqlite.findOrgMemberRole(organisationId, userId);
+        if (persisted)
+            return persisted;
+        // The built-in local identity exists only for explicitly enabled development access.
+        if (organisationId === 'org-default' && userId === 'user-local-owner' && process.env.NODE_ENV !== 'production' && process.env.AUTH_MODE !== 'oidc' && process.env.REQUIRE_AUTH !== 'true')
+            return 'OWNER';
+        return null;
     }
     getWorkspaceForOrg(workspaceId, organisationId) {
         const all = this.sqlite.listWorkspaces();
@@ -160,7 +168,10 @@ let ControlPlaneStore = class ControlPlaneStore {
             id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             createdAt: new Date().toISOString(),
         };
-        this.auditLogs.push(rec);
+        this.sqlite.saveOrganisationAudit(rec);
+        this.auditLogs.push({ ...rec, metadata: {} });
+        if (this.auditLogs.length > 10000)
+            this.auditLogs.splice(0, this.auditLogs.length - 10000);
         return rec;
     }
     onSyncEvent(listener) {

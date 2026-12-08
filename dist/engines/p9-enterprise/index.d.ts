@@ -23,6 +23,7 @@ export interface CaptureSession {
 }
 export declare class ProxyCaptureManager {
     private readonly sessions;
+    private activeRequests;
     listSessions(workspaceId: string): {
         id: string;
         workspaceId: string;

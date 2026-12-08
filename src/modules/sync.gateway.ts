@@ -18,6 +18,7 @@ interface AuthedSocket extends Socket {
     authUser?: AuthSessionUser;
     workspaceId?: string;
     tunnelToken?: string;
+    authExpiresAt?: number;
   };
 }
 
@@ -44,17 +45,13 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
 
   private readonly presenceByWorkspace = new Map<string, Map<string, PresenceEntry>>();
   private readonly tunnelSocketsByToken = new Map<string, AuthedSocket>();
-  private readonly pendingTunnelRequests = new Map<
-    string,
-    { resolve: (res: { statusCode: number; headers: Record<string, string>; bodyText: string }) => void; reject: (err: Error) => void }
-  >();
 
   constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore) {}
 
   onModuleInit(): void {
     this.store.onSyncEvent((event) => {
       if (!this.server) return;
-      this.server.to(`ws:${event.workspaceId}`).emit('sync:hint', {
+      void this.emitWorkspace(event.workspaceId, 'sync:hint', {
         workspaceId: event.workspaceId,
         sequence: event.sequence,
         entityType: event.entityType,
@@ -75,7 +72,7 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (rawToken) {
       user =
         process.env.AUTH_MODE === 'oidc'
-          ? await verifyOidcAccessToken(rawToken)
+          ? (await verifyOidcAccessToken(rawToken)) ?? verifySessionToken(rawToken)
           : verifySessionToken(rawToken);
     } else if (
       process.env.NODE_ENV !== 'production' &&
@@ -96,7 +93,7 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       return;
     }
 
-    if (user.sid && process.env.SINGLE_DEVICE_SESSION !== 'false') {
+    if (user.sid) {
       const activeSession = this.store.sqlite.getActiveSession(user.userId);
       if (!activeSession || activeSession.sessionId !== user.sid) {
         client.disconnect(true);
@@ -105,6 +102,13 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
 
     client.data.authUser = user;
+    if (rawToken) { try { const body = JSON.parse(Buffer.from(rawToken.split('.')[1] || '', 'base64url').toString('utf8')) as { exp?: number }; if (typeof body.exp === 'number') client.data.authExpiresAt = body.exp * 1000; } catch { client.disconnect(true); } }
+  }
+
+  private activeUser(client: AuthedSocket): AuthSessionUser | null {
+    const user = client.data.authUser;
+    if (!user || client.data.authExpiresAt && client.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(user.organisationId, user.userId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid) { client.disconnect(true); return null; }
+    return user;
   }
 
   @SubscribeMessage('sync:subscribe')
@@ -112,7 +116,7 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: AuthedSocket,
     @MessageBody() payload: { workspaceId?: string },
   ) {
-    const user = client.data.authUser;
+    const user = this.activeUser(client);
     if (!user || !payload?.workspaceId) {
       return { ok: false, code: 'UNAUTHORIZED' };
     }
@@ -120,6 +124,8 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     if (!ws) {
       return { ok: false, code: 'FORBIDDEN' };
     }
+    const previous = client.data.workspaceId;
+    if (previous && previous !== ws.id) { await client.leave(`ws:${previous}`); this.presenceByWorkspace.get(previous)?.delete(client.id); this.broadcastPresence(previous); }
     client.data.workspaceId = ws.id;
     await client.join(`ws:${ws.id}`);
     this.broadcastPresence(ws.id);
@@ -140,10 +146,22 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
+  private async emitWorkspace(workspaceId: string, event: string, payload: unknown): Promise<void> {
+    if (!this.server) return;
+    try {
+      const sockets = await this.server.in(`ws:${workspaceId}`).fetchSockets();
+      for (const socket of sockets) {
+        const user = socket.data.authUser as AuthSessionUser | undefined;
+        if (!user || socket.data.authExpiresAt && socket.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(user.organisationId, user.userId) || !this.store.getWorkspaceForOrg(workspaceId, user.organisationId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid) socket.disconnect(true);
+        else socket.emit(event, payload);
+      }
+    } catch { /* A failed fanout must not bypass authorization or fail a saved change. */ }
+  }
+
   private broadcastPresence(workspaceId: string): void {
     if (!this.server) return;
     const entries = [...(this.presenceByWorkspace.get(workspaceId)?.values() ?? [])];
-    this.server.to(`ws:${workspaceId}`).emit('presence:state', { workspaceId, members: entries });
+    void this.emitWorkspace(workspaceId, 'presence:state', { workspaceId, members: entries });
   }
 
   @SubscribeMessage('presence:focus')
@@ -151,10 +169,10 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     @ConnectedSocket() client: AuthedSocket,
     @MessageBody() payload: { workspaceId?: string; requestId?: string | null },
   ) {
-    const user = client.data.authUser;
+    const user = this.activeUser(client);
     const wsId = payload?.workspaceId ?? client.data.workspaceId;
-    if (!user || !wsId) return { ok: false };
-    client.data.workspaceId = wsId;
+    if (!user || !wsId || !this.store.getWorkspaceForOrg(wsId, user.organisationId) || wsId !== client.data.workspaceId) return { ok: false };
+    if (payload.requestId) { const request = this.store.getRequestForOrg(payload.requestId, user.organisationId); if (!request || request.workspaceId !== wsId) return { ok: false }; }
     const map = this.presenceByWorkspace.get(wsId) ?? new Map<string, PresenceEntry>();
     map.set(client.id, {
       socketId: client.id,
@@ -169,59 +187,9 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     return { ok: true };
   }
 
-  // --- P9-07: WebSocket CLI Tunnel Relay ---
   @SubscribeMessage('tunnel:register')
-  handleTunnelRegister(
-    @ConnectedSocket() client: AuthedSocket,
-    @MessageBody() payload: { token?: string },
-  ) {
-    if (!payload?.token) return { ok: false };
-    client.data.tunnelToken = payload.token;
-    this.tunnelSocketsByToken.set(payload.token, client);
-    return { ok: true };
-  }
+  handleTunnelRegister() { return { ok: false, code: 'LOCAL_AGENT_PAIRING_REQUIRED' }; }
 
   @SubscribeMessage('tunnel:response')
-  handleTunnelResponse(
-    @MessageBody() payload: { requestId: string; statusCode: number; headers?: Record<string, string>; bodyText?: string; error?: string },
-  ) {
-    const pending = this.pendingTunnelRequests.get(payload.requestId);
-    if (!pending) return { ok: false };
-    this.pendingTunnelRequests.delete(payload.requestId);
-    if (payload.error) {
-      pending.reject(new Error(payload.error));
-    } else {
-      pending.resolve({
-        statusCode: payload.statusCode,
-        headers: payload.headers ?? {},
-        bodyText: payload.bodyText ?? '',
-      });
-    }
-    return { ok: true };
-  }
-
-  async forwardViaTunnel(token: string, req: { method: string; url: string; headers?: Record<string, string>; body?: string }) {
-    const socket = this.tunnelSocketsByToken.get(token);
-    if (!socket) {
-      throw new Error('Tunnel agent is not currently connected over WebSocket');
-    }
-    const requestId = `tunreq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    return new Promise<{ statusCode: number; headers: Record<string, string>; bodyText: string }>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingTunnelRequests.delete(requestId);
-        reject(new Error('Tunnel agent timed out'));
-      }, 15_000);
-      this.pendingTunnelRequests.set(requestId, {
-        resolve: (r) => {
-          clearTimeout(timer);
-          resolve(r);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      socket.emit('tunnel:request', { requestId, ...req });
-    });
-  }
+  handleTunnelResponse() { return { ok: false, code: 'LOCAL_AGENT_PAIRING_REQUIRED' }; }
 }

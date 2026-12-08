@@ -1,10 +1,12 @@
+import dns from 'node:dns';
+import type { LookupFunction } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 
 function isBlockedIpAddress(ip: string): boolean {
   const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
   if (normalized === '::1' || normalized === '::') return true;
-  if (normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe80:')) return true;
+  if (normalized.startsWith('fc') || normalized.startsWith('fd') || /^fe[89ab]/.test(normalized) || normalized.startsWith('ff')) return true;
   let v4Candidate = normalized.startsWith('::ffff:') ? normalized.slice(7) : normalized;
   const hexMapped = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v4Candidate);
   if (hexMapped) {
@@ -15,7 +17,7 @@ function isBlockedIpAddress(ip: string): boolean {
   const parts = v4Candidate.split('.').map(Number);
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return false;
   const [a, b] = parts as [number, number, number, number];
-  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 10 || a === 127 || a === 0 || a >= 224) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
@@ -61,3 +63,24 @@ export async function validateExecutionTarget(url: URL): Promise<void> {
   }
 }
 
+
+// Validate the DNS answer actually supplied to the socket, closing the gap between
+// a preflight DNS check and a later connection lookup (DNS rebinding).
+export function assertExecutionAddress(hostname: string, address: string): void {
+  if (process.env.REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS === 'true') return;
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (process.env.ALLOW_LOCALHOST_EXECUTION === 'true' && ['localhost', '127.0.0.1', '::1'].includes(host) && ['127.0.0.1', '::1'].includes(address)) return;
+  if (isBlockedIpAddress(address)) throw Object.assign(new Error('The connection resolved to a blocked address.'), { code: 'SSRF_BLOCKED_DNS' });
+}
+
+export const executionLookup: LookupFunction = (hostname, options, callback) => {
+  dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
+    if (error) { callback(error, '', 0); return; }
+    try {
+      for (const answer of addresses) assertExecutionAddress(hostname, answer.address);
+      if (!addresses.length) throw Object.assign(new Error('Target has no DNS addresses.'), { code: 'ENOTFOUND' });
+    } catch (error) { callback(error as NodeJS.ErrnoException, '', 0); return; }
+    if (options.all) callback(null, addresses);
+    else callback(null, addresses[0]!.address, addresses[0]!.family);
+  });
+};

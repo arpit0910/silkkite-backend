@@ -1,3 +1,6 @@
+import { DesignRulesSchema, type DesignRules } from '../contracts/design-rules.js';
+import type { CollectionReview } from '../contracts/collection-review.js';
+import { MonitorPolicySchema, type MonitorPolicy } from '../services/monitor-policy.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -437,6 +440,24 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
   { version: 14, name: '014_email_delivery_health', sql: `CREATE TABLE email_delivery_events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, delivered INTEGER NOT NULL, created_at TEXT NOT NULL);` },
   { version: 15, name: '015_persistent_docs_domains', sql: `CREATE TABLE docs_domains (host TEXT PRIMARY KEY, collection_id TEXT NOT NULL, token TEXT NOT NULL);` },
   { version: 16, name: '016_persistent_catalog', sql: `CREATE TABLE IF NOT EXISTS catalog_publications (collection_id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL, published_by TEXT NOT NULL, published_at TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_catalog_org ON catalog_publications(organisation_id);` },
+  { version: 17, name: '017_free_team_workflows', sql: `
+    ALTER TABLE catalog_publications ADD COLUMN owner TEXT NOT NULL DEFAULT '';
+    ALTER TABLE catalog_publications ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active';
+    ALTER TABLE catalog_publications ADD COLUMN api_version TEXT NOT NULL DEFAULT '1.0.0';
+    ALTER TABLE catalog_publications ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';
+    CREATE TABLE design_rules (workspace_id TEXT PRIMARY KEY, rules_json TEXT NOT NULL);
+    CREATE TABLE catalog_imports (collection_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, organisation_id TEXT NOT NULL, source_version TEXT NOT NULL, source_published_at TEXT NOT NULL);
+    CREATE TABLE managed_secrets (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, owner_id TEXT NOT NULL, name TEXT NOT NULL, ciphertext TEXT NOT NULL, origins_json TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, UNIQUE(workspace_id, owner_id, name));
+    CREATE TABLE organisation_audit (id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL, data_json TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX idx_org_audit ON organisation_audit(organisation_id, created_at);
+    CREATE TABLE spec_baselines (id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL, UNIQUE(spec_id, version));
+    CREATE INDEX idx_spec_baselines ON spec_baselines(spec_id, version);
+    CREATE TABLE collection_reviews (id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT NOT NULL, data_json TEXT NOT NULL);
+    CREATE INDEX idx_collection_reviews ON collection_reviews(organisation_id, target_id);
+    CREATE TABLE monitor_policies (monitor_id TEXT PRIMARY KEY, policy_json TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, incident_open INTEGER NOT NULL DEFAULT 0, last_notified_at TEXT);
+    CREATE TABLE monitor_samples (id INTEGER PRIMARY KEY, monitor_id TEXT NOT NULL, status TEXT NOT NULL, total_ms REAL NOT NULL, failed_requests INTEGER NOT NULL, failed_assertions INTEGER NOT NULL, created_at TEXT NOT NULL);
+    CREATE INDEX idx_monitor_samples ON monitor_samples(monitor_id, id);
+  ` },
 ];
 
 export class ConflictError extends Error {
@@ -1514,6 +1535,15 @@ export class SqliteStorage {
       );
   }
 
+  findOrgMemberRole(organisationId: string, userId: string): string | null {
+    const row = this.db.prepare('SELECT role FROM org_members WHERE organisation_id = ? AND user_id = ?').get(organisationId, userId) as { role: string } | undefined;
+    return row?.role ?? null;
+  }
+
+  deleteOrgMember(organisationId: string, id: string): void {
+    this.db.prepare('DELETE FROM org_members WHERE organisation_id = ? AND id = ?').run(organisationId, id);
+  }
+
   listOrgMembers(): Array<{
     id: string;
     organisationId: string;
@@ -1657,6 +1687,25 @@ export class SqliteStorage {
 
   dueMonitorIds(now: string) {
     return (this.db.prepare('SELECT id FROM monitors WHERE enabled = 1 AND next_run_at <= ? AND (lease_until IS NULL OR lease_until <= ?) ORDER BY next_run_at LIMIT 10').all(now, now) as Array<{ id: string }>).map(row => row.id);
+  }
+
+  getMonitorPolicy(id: string) {
+    const row = this.db.prepare('SELECT policy_json, failures, incident_open, last_notified_at FROM monitor_policies WHERE monitor_id = ?').get(id) as { policy_json: string; failures: number; incident_open: number; last_notified_at: string | null } | undefined;
+    return { policy: MonitorPolicySchema.parse(row ? JSON.parse(row.policy_json) : { failureThreshold: 1, cooldownMinutes: 0, notifyRecovery: false }), failures: row?.failures ?? 0, incidentOpen: Boolean(row?.incident_open), lastNotifiedAt: row?.last_notified_at ?? null };
+  }
+  saveMonitorPolicy(id: string, policy: MonitorPolicy) {
+    this.db.prepare('INSERT INTO monitor_policies (monitor_id, policy_json) VALUES (?, ?) ON CONFLICT(monitor_id) DO UPDATE SET policy_json = excluded.policy_json').run(id, JSON.stringify(policy));
+  }
+  updateMonitorIncident(id: string, failures: number, incidentOpen: boolean, notifiedAt: string | null) {
+    if (!this.db.prepare('SELECT monitor_id FROM monitor_policies WHERE monitor_id = ?').get(id)) this.saveMonitorPolicy(id, this.getMonitorPolicy(id).policy);
+    this.db.prepare('UPDATE monitor_policies SET failures = ?, incident_open = ?, last_notified_at = ? WHERE monitor_id = ?').run(failures, incidentOpen ? 1 : 0, notifiedAt, id);
+  }
+  recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number) {
+    this.db.prepare('INSERT INTO monitor_samples (monitor_id, status, total_ms, failed_requests, failed_assertions, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, status, Number.isFinite(totalMs) ? Math.max(0, totalMs) : 0, failedRequests, failedAssertions, new Date().toISOString());
+    this.db.prepare('DELETE FROM monitor_samples WHERE monitor_id = ? AND id NOT IN (SELECT id FROM monitor_samples WHERE monitor_id = ? ORDER BY id DESC LIMIT 500)').run(id, id);
+  }
+  listMonitorSamples(id: string) {
+    return this.db.prepare('SELECT id, status, total_ms AS totalMs, failed_requests AS failedRequests, failed_assertions AS failedAssertions, created_at AS createdAt FROM monitor_samples WHERE monitor_id = ? ORDER BY id DESC LIMIT 100').all(id) as Array<{ id: number; status: string; totalMs: number; failedRequests: number; failedAssertions: number; createdAt: string }>;
   }
 
   claimMonitor(id: string, owner: string, now: string, scheduled: boolean) {
@@ -1931,16 +1980,69 @@ export class SqliteStorage {
     };
   }
 
-  publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string) {
+  getDesignRules(workspaceId: string): DesignRules {
+    const row = this.db.prepare('SELECT rules_json FROM design_rules WHERE workspace_id = ?').get(workspaceId) as { rules_json: string } | undefined;
+    return DesignRulesSchema.parse(row ? JSON.parse(row.rules_json) : {});
+  }
+  saveDesignRules(workspaceId: string, rules: DesignRules) { this.db.prepare('INSERT INTO design_rules (workspace_id, rules_json) VALUES (?, ?) ON CONFLICT(workspace_id) DO UPDATE SET rules_json = excluded.rules_json').run(workspaceId, JSON.stringify(rules)); }
+  recordCatalogImport(collectionId: string, sourceId: string, organisationId: string, version: string, publishedAt: string) { this.db.prepare('INSERT INTO catalog_imports (collection_id, source_id, organisation_id, source_version, source_published_at) VALUES (?, ?, ?, ?, ?)').run(collectionId, sourceId, organisationId, version, publishedAt); }
+  listCatalogUpdates(organisationId: string) {
+    const rows = this.db.prepare(`SELECT i.collection_id AS collectionId, c.name AS collectionName, i.source_id AS sourceId, i.source_version AS importedVersion, p.api_version AS currentVersion, p.published_at AS currentPublishedAt, i.source_published_at AS importedPublishedAt FROM catalog_imports i JOIN collections c ON c.id = i.collection_id JOIN workspaces w ON w.id = c.workspace_id JOIN catalog_publications p ON p.collection_id = i.source_id WHERE i.organisation_id = ? AND w.organisation_id = ? AND p.organisation_id = ?`).all(organisationId, organisationId, organisationId) as Array<{ collectionId: string; collectionName: string; sourceId: string; importedVersion: string; currentVersion: string; currentPublishedAt: string; importedPublishedAt: string }>;
+    return rows.map(row => ({ ...row, updateAvailable: row.importedVersion !== row.currentVersion || row.importedPublishedAt !== row.currentPublishedAt }));
+  }
+
+  listManagedSecrets(workspaceId: string, userId: string) {
+    return this.db.prepare("SELECT id, workspace_id AS workspaceId, owner_id AS ownerId, name, ciphertext, origins_json AS originsJson, version, updated_at AS updatedAt FROM managed_secrets WHERE workspace_id = ? AND (owner_id = '' OR owner_id = ?) ORDER BY name").all(workspaceId, userId) as Array<{ id: string; workspaceId: string; ownerId: string; name: string; ciphertext: string; originsJson: string; version: number; updatedAt: string }>;
+  }
+  saveManagedSecret(secret: { id: string; workspaceId: string; ownerId: string; name: string; ciphertext: string; origins: string[] }) {
+    this.db.prepare('INSERT INTO managed_secrets (id, workspace_id, owner_id, name, ciphertext, origins_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?) ON CONFLICT(workspace_id, owner_id, name) DO UPDATE SET ciphertext = excluded.ciphertext, origins_json = excluded.origins_json, version = managed_secrets.version + 1, updated_at = excluded.updated_at').run(secret.id, secret.workspaceId, secret.ownerId, secret.name, secret.ciphertext, JSON.stringify(secret.origins), new Date().toISOString());
+  }
+  deleteManagedSecret(id: string, workspaceId: string) { return this.db.prepare('DELETE FROM managed_secrets WHERE id = ? AND workspace_id = ?').run(id, workspaceId).changes > 0; }
+  saveOrganisationAudit(entry: import('../auth/session.js').AuditLogRecord) {
+    // Audit contains identifiers and actions; free-text payloads and credentials stay out of the archive.
+    const sanitized = { ...entry, metadata: {} };
+    this.db.prepare('INSERT INTO organisation_audit (id, organisation_id, data_json, created_at) VALUES (?, ?, ?, ?)').run(entry.id, entry.organisationId, JSON.stringify(sanitized), entry.createdAt);
+    this.db.prepare('DELETE FROM organisation_audit WHERE organisation_id = ? AND id NOT IN (SELECT id FROM organisation_audit WHERE organisation_id = ? ORDER BY created_at DESC LIMIT 10000)').run(entry.organisationId, entry.organisationId);
+  }
+  listOrganisationAudit(organisationId: string) {
+    const rows = this.db.prepare('SELECT data_json FROM organisation_audit WHERE organisation_id = ? ORDER BY created_at DESC LIMIT 10000').all(organisationId) as Array<{ data_json: string }>;
+    return rows.map(row => JSON.parse(row.data_json) as import('../auth/session.js').AuditLogRecord);
+  }
+
+  saveCollectionReview(review: CollectionReview) {
+    this.db.prepare('INSERT INTO collection_reviews (id, organisation_id, source_id, target_id, data_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json WHERE collection_reviews.organisation_id = excluded.organisation_id').run(review.id, review.organisationId, review.sourceCollectionId, review.targetCollectionId, JSON.stringify(review));
+  }
+  getCollectionReview(id: string): CollectionReview | null {
+    const row = this.db.prepare('SELECT data_json FROM collection_reviews WHERE id = ?').get(id) as { data_json: string } | undefined;
+    return row ? JSON.parse(row.data_json) as CollectionReview : null;
+  }
+  listCollectionReviews(organisationId: string, collectionId: string): CollectionReview[] {
+    const rows = this.db.prepare('SELECT data_json FROM collection_reviews WHERE organisation_id = ? AND (source_id = ? OR target_id = ?) ORDER BY rowid DESC LIMIT 100').all(organisationId, collectionId, collectionId) as Array<{ data_json: string }>;
+    return rows.map(row => JSON.parse(row.data_json) as CollectionReview);
+  }
+
+  publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string, metadata?: { owner: string; lifecycle: string; version: string; tags: string[] }) {
     this.db.prepare(`INSERT INTO catalog_publications (collection_id, organisation_id, published_by, published_at) VALUES (?, ?, ?, ?)
       ON CONFLICT(collection_id) DO UPDATE SET published_by = excluded.published_by, published_at = excluded.published_at WHERE catalog_publications.organisation_id = excluded.organisation_id`).run(collectionId, organisationId, publishedBy, new Date().toISOString());
+    if (metadata) this.db.prepare('UPDATE catalog_publications SET owner = ?, lifecycle = ?, api_version = ?, tags_json = ? WHERE collection_id = ? AND organisation_id = ?').run(metadata.owner, metadata.lifecycle, metadata.version, JSON.stringify(metadata.tags), collectionId, organisationId);
   }
 
   listCatalogEntries(organisationId: string) {
-    return this.db.prepare(`SELECT c.id AS collectionId, p.organisation_id AS organisationId, c.name, c.description,
-      (SELECT COUNT(*) FROM requests r WHERE r.collection_id = c.id) AS requestCount, p.published_by AS publishedBy, p.published_at AS publishedAt
+    const rows = this.db.prepare(`SELECT c.id AS collectionId, p.organisation_id AS organisationId, c.name, c.description,
+      (SELECT COUNT(*) FROM requests r WHERE r.collection_id = c.id) AS requestCount, p.published_by AS publishedBy, p.published_at AS publishedAt,
+      p.owner, p.lifecycle, p.api_version AS version, p.tags_json AS tagsJson
       FROM catalog_publications p JOIN collections c ON c.id = p.collection_id JOIN workspaces w ON w.id = c.workspace_id
-      WHERE p.organisation_id = ? AND w.organisation_id = ? ORDER BY p.published_at DESC`).all(organisationId, organisationId) as Array<{ collectionId: string; organisationId: string; name: string; description: string; requestCount: number; publishedBy: string; publishedAt: string }>;
+      WHERE p.organisation_id = ? AND w.organisation_id = ? ORDER BY p.published_at DESC`).all(organisationId, organisationId) as Array<{ collectionId: string; organisationId: string; name: string; description: string; requestCount: number; publishedBy: string; publishedAt: string; owner: string; lifecycle: 'draft' | 'active' | 'deprecated'; version: string; tagsJson: string }>;
+    return rows.map(({ tagsJson, ...row }) => ({ ...row, tags: JSON.parse(tagsJson) as string[] }));
+  }
+
+  approveSpecBaseline(spec: { id: string; version: number; content: string }, approvedBy: string) {
+    this.db.prepare('INSERT OR IGNORE INTO spec_baselines (id, spec_id, version, content, approved_by, approved_at) VALUES (?, ?, ?, ?, ?, ?)').run(crypto.randomUUID(), spec.id, spec.version, spec.content, approvedBy, new Date().toISOString());
+    return this.getSpecBaseline(spec.id)!;
+  }
+
+  getSpecBaseline(specId: string) {
+    return this.db.prepare('SELECT id, spec_id AS specId, version, content, approved_by AS approvedBy, approved_at AS approvedAt FROM spec_baselines WHERE spec_id = ? ORDER BY version DESC LIMIT 1').get(specId) as { id: string; specId: string; version: number; content: string; approvedBy: string; approvedAt: string } | undefined;
   }
 
   unpublishCatalogEntry(collectionId: string, organisationId: string) {
@@ -2056,6 +2158,26 @@ export class SqliteStorage {
   }
 
   // --- P8-04: Org SSO / SCIM ---
+  containLegacySamlAuthentication(): string[] {
+    return this.transaction(() => {
+      const now = new Date().toISOString();
+      // Previously issued SAML sessions must not survive the verifier shutdown.
+      this.db.prepare("UPDATE personal_access_tokens SET revoked_at = ? WHERE revoked_at IS NULL AND user_id IN (SELECT user_id FROM user_sessions WHERE device_label = 'saml-sso')").run(now);
+      this.db.prepare("DELETE FROM user_sessions WHERE device_label = 'saml-sso'").run();
+      const rows = this.db.prepare('SELECT organisation_id, config_json FROM org_sso_scim').all() as Array<{ organisation_id: string; config_json: string }>;
+      const affected: string[] = [];
+      for (const row of rows) {
+        const config = JSON.parse(row.config_json) as Record<string, unknown>;
+        if (config.samlEnabled !== true) continue;
+        this.db.prepare('UPDATE personal_access_tokens SET revoked_at = ? WHERE organisation_id = ? AND revoked_at IS NULL').run(now, row.organisation_id);
+        this.db.prepare('DELETE FROM user_sessions WHERE user_id IN (SELECT user_id FROM org_members WHERE organisation_id = ?)').run(row.organisation_id);
+        this.upsertOrgSsoScim(row.organisation_id, { ...config, samlEnabled: false });
+        affected.push(row.organisation_id);
+      }
+      return affected;
+    });
+  }
+
   getOrgSsoScim(organisationId: string): Record<string, unknown> | null {
     const row = this.db
       .prepare('SELECT config_json FROM org_sso_scim WHERE organisation_id = ?')

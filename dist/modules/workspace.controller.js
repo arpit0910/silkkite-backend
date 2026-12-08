@@ -10,9 +10,14 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
-import { reviewSpecChanges } from '../engines/enterprise-connectors/spec-review.js';
+import { fetchVault } from '../services/vault-fetch.js';
+import { DesignRulesSchema } from '../contracts/design-rules.js';
+import { sealSecret } from '../auth/encryption.js';
+import { resolveManagedSecret, secretContext } from '../services/managed-vault.js';
+import { createHash } from 'node:crypto';
+import { reviewSpecChanges, affectedRequestsForSpec } from '../engines/enterprise-connectors/spec-review.js';
 import { getRequestChanges } from '../engines/import-export/change-impact.js';
-import { BadRequestException, Body, Controller, ConflictException, Delete, Get, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ConflictException, Delete, Get, Header, ForbiddenException, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
 import YAML from 'yaml';
 import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
 import { z } from 'zod';
@@ -29,7 +34,6 @@ const CreateWorkspaceBody = z.object({
 });
 let WorkspaceController = class WorkspaceController {
     store;
-    pullRequests = new Map();
     constructor(store) {
         this.store = store;
     }
@@ -634,88 +638,129 @@ let WorkspaceController = class WorkspaceController {
         const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
         if (!col)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-        const items = [...this.pullRequests.values()].filter((pr) => pr.organisationId === req.authUser.organisationId &&
-            (pr.targetCollectionId === id || pr.sourceCollectionId === id));
+        const items = this.store.sqlite.listCollectionReviews(req.authUser.organisationId, id);
         return { items };
     }
     createCollectionPr(req, sourceId, rawBody) {
-        const body = z
-            .object({
-            targetCollectionId: z.string().min(1),
-            title: z.string().min(1).max(200),
-        })
-            .parse(rawBody);
-        const sourceCol = this.store.getCollectionForOrg(sourceId, req.authUser.organisationId);
-        const targetCol = this.store.getCollectionForOrg(body.targetCollectionId, req.authUser.organisationId);
-        if (!sourceCol || !targetCol) {
-            throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Source or target collection not found' });
-        }
-        const sourceReqs = this.store.sqlite.listRequests(sourceCol.id);
-        const targetReqs = this.store.sqlite.listRequests(targetCol.id);
-        const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate}`;
-        const targetMap = new Map(targetReqs.map((r) => [keyOf(r), r]));
-        const sourceMap = new Map(sourceReqs.map((r) => [keyOf(r), r]));
-        const added = sourceReqs.filter((r) => !targetMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
-        const modified = sourceReqs
-            .filter((r) => {
-            const t = targetMap.get(keyOf(r));
-            return t && (t.name !== r.name || JSON.stringify(t.body) !== JSON.stringify(r.body));
-        })
-            .map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
-        const removed = targetReqs.filter((r) => !sourceMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
-        const pr = {
-            id: newId('pr'),
-            organisationId: req.authUser.organisationId,
-            sourceCollectionId: sourceCol.id,
-            targetCollectionId: targetCol.id,
-            title: body.title.trim(),
-            status: 'open',
-            createdBy: req.authUser.email,
-            createdAt: new Date().toISOString(),
-            diff: { added, modified, removed },
-        };
-        this.pullRequests.set(pr.id, pr);
-        return pr;
+        return this.store.sqlite.transaction(() => {
+            const body = z
+                .object({
+                targetCollectionId: z.string().min(1),
+                title: z.string().min(1).max(200),
+            })
+                .parse(rawBody);
+            const sourceCol = this.store.getCollectionForOrg(sourceId, req.authUser.organisationId);
+            const targetCol = this.store.getCollectionForOrg(body.targetCollectionId, req.authUser.organisationId);
+            if (sourceId === body.targetCollectionId)
+                throw new BadRequestException({ code: 'DISTINCT_COLLECTIONS_REQUIRED', message: 'Choose a different source and target collection.' });
+            if (!sourceCol || !targetCol) {
+                throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Source or target collection not found' });
+            }
+            const sourceReqs = this.store.sqlite.listRequests(sourceCol.id);
+            const targetReqs = this.store.sqlite.listRequests(targetCol.id);
+            const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate}`;
+            const targetMap = new Map(targetReqs.map((r) => [keyOf(r), r]));
+            const sourceMap = new Map(sourceReqs.map((r) => [keyOf(r), r]));
+            const added = sourceReqs.filter((r) => !targetMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
+            const modified = sourceReqs
+                .filter((r) => {
+                const t = targetMap.get(keyOf(r));
+                return t && (getRequestChanges(t, r).length > 0 || JSON.stringify(t.auth) !== JSON.stringify(r.auth) || JSON.stringify(t.scripts) !== JSON.stringify(r.scripts) || JSON.stringify(t.settings) !== JSON.stringify(r.settings));
+            })
+                .map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate, changes: [...getRequestChanges(targetMap.get(keyOf(r)), r), ...(JSON.stringify(targetMap.get(keyOf(r)).auth) !== JSON.stringify(r.auth) ? ['authentication'] : []), ...(JSON.stringify(targetMap.get(keyOf(r)).scripts) !== JSON.stringify(r.scripts) ? ['scripts'] : [])] }));
+            const removed = targetReqs.filter((r) => !sourceMap.has(keyOf(r))).map((r) => ({ name: r.name, method: r.method, urlTemplate: r.urlTemplate }));
+            const pr = {
+                id: newId('pr'),
+                organisationId: req.authUser.organisationId,
+                sourceCollectionId: sourceCol.id,
+                targetCollectionId: targetCol.id,
+                title: body.title.trim(),
+                status: 'open',
+                createdBy: req.authUser.email,
+                createdById: req.authUser.userId,
+                sourceFingerprint: this.reviewFingerprint(sourceCol.id), targetFingerprint: this.reviewFingerprint(targetCol.id),
+                approvals: [], comments: [], ci: { status: 'not-run' },
+                createdAt: new Date().toISOString(),
+                diff: { added, modified, removed },
+            };
+            this.store.sqlite.saveCollectionReview(pr);
+            return pr;
+        });
+    }
+    reviewFingerprint(collectionId) {
+        return createHash('sha256').update(JSON.stringify({ collection: this.store.sqlite.getCollection(collectionId), requests: this.store.sqlite.listRequests(collectionId), folders: this.store.sqlite.listFolders(collectionId) })).digest('hex');
+    }
+    ownedReview(req, id) {
+        const review = this.store.sqlite.getCollectionReview(id);
+        if (!review || review.organisationId !== req.authUser.organisationId || !this.store.getCollectionForOrg(review.sourceCollectionId, req.authUser.organisationId) || !this.store.getCollectionForOrg(review.targetCollectionId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'PR_NOT_FOUND', message: 'Review or collection not found' });
+        return review;
+    }
+    assertReviewCurrent(review) {
+        if (this.reviewFingerprint(review.sourceCollectionId) !== review.sourceFingerprint || this.reviewFingerprint(review.targetCollectionId) !== review.targetFingerprint)
+            throw new ConflictException({ code: 'REVIEW_STALE', message: 'The source or target changed. Create a new review and obtain approval for the current changes.' });
+    }
+    commentCollectionPr(req, id, rawBody) {
+        return this.store.sqlite.transaction(() => {
+            const review = this.ownedReview(req, id), body = z.object({ text: z.string().trim().min(1).max(4000) }).parse(rawBody);
+            if (review.comments.length >= 200)
+                throw new BadRequestException({ code: 'REVIEW_COMMENT_LIMIT', message: 'This review has reached its comment limit.' });
+            review.comments.push({ id: newId('comment'), userId: req.authUser.userId, email: req.authUser.email, text: body.text, createdAt: new Date().toISOString() });
+            this.store.sqlite.saveCollectionReview(review);
+            return review;
+        });
+    }
+    approveCollectionPr(req, id) {
+        return this.store.sqlite.transaction(() => {
+            const review = this.ownedReview(req, id);
+            this.assertReviewCurrent(review);
+            if (review.status !== 'open' || review.createdById === req.authUser.userId)
+                throw new BadRequestException({ code: 'INDEPENDENT_REVIEW_REQUIRED', message: 'An open review needs approval from a different team member.' });
+            review.approvals = [...review.approvals.filter(approval => approval.userId !== req.authUser.userId), { userId: req.authUser.userId, email: req.authUser.email, approvedAt: new Date().toISOString() }];
+            this.store.sqlite.saveCollectionReview(review);
+            return review;
+        });
+    }
+    recordCollectionPrCi(req, id, rawBody) {
+        const body = z.object({ status: z.enum(['pending', 'passed', 'failed']), url: z.string().url().max(2000).refine(value => new URL(value).protocol === 'https:', 'Use an HTTPS CI report URL').optional() }).parse(rawBody);
+        return this.store.sqlite.transaction(() => { const review = this.ownedReview(req, id); this.assertReviewCurrent(review); review.ci = { ...body, recordedBy: req.authUser.email }; this.store.sqlite.saveCollectionReview(review); return review; });
     }
     mergeCollectionPr(req, prId) {
-        const pr = this.pullRequests.get(prId);
-        if (!pr || pr.organisationId !== req.authUser.organisationId) {
-            throw new NotFoundException({ code: 'PR_NOT_FOUND', message: 'Pull request not found' });
-        }
-        if (pr.status === 'merged')
-            return pr;
-        const sourceReqs = this.store.sqlite.listRequests(pr.sourceCollectionId);
-        const targetReqs = this.store.sqlite.listRequests(pr.targetCollectionId);
-        const keyOf = (r) => `${r.method.toUpperCase()} ${r.urlTemplate}`;
-        const targetMap = new Map(targetReqs.map((r) => [keyOf(r), r]));
-        for (const r of sourceReqs) {
-            const existing = targetMap.get(keyOf(r));
-            if (!existing) {
-                this.store.sqlite.saveRequest({
-                    ...r,
-                    id: newId('req'),
-                    collectionId: pr.targetCollectionId,
-                    folderId: null,
-                    version: 1,
-                });
+        return this.store.sqlite.transaction(() => {
+            const review = this.ownedReview(req, prId);
+            if (review.status === 'merged')
+                return review;
+            this.assertReviewCurrent(review);
+            if (!review.approvals.some(approval => ['OWNER', 'ADMIN', 'EDITOR'].includes(this.store.getMemberRole(req.authUser.organisationId, approval.userId) || '')))
+                throw new ConflictException({ code: 'REVIEW_APPROVAL_REQUIRED', message: 'Obtain an independent team approval before merging.' });
+            if (review.ci.status === 'failed' || review.ci.status === 'pending')
+                throw new ConflictException({ code: 'CI_NOT_PASSED', message: 'Resolve the recorded CI result before merging.' });
+            const target = this.store.getCollectionForOrg(review.targetCollectionId, req.authUser.organisationId);
+            const sourceRequests = this.store.sqlite.listRequests(review.sourceCollectionId), targetRequests = this.store.sqlite.listRequests(review.targetCollectionId);
+            const key = (request) => `${request.method.toUpperCase()} ${request.urlTemplate}`;
+            const targets = new Map(targetRequests.map(request => [key(request), request]));
+            for (const request of sourceRequests) {
+                const existing = targets.get(key(request));
+                if (existing && !getRequestChanges(existing, request).length && JSON.stringify(existing.auth) === JSON.stringify(request.auth) && JSON.stringify(existing.scripts) === JSON.stringify(request.scripts) && JSON.stringify(existing.settings) === JSON.stringify(request.settings))
+                    continue;
+                const script = (phase) => ({ ...request.scripts[phase], approved: existing?.scripts[phase].code === request.scripts[phase].code ? existing.scripts[phase].approved : false });
+                this.store.sqlite.saveRequest({ ...request, id: existing?.id ?? newId('req'), workspaceId: target.workspaceId, collectionId: target.id, folderId: existing?.folderId ?? null, scripts: { preRequest: script('preRequest'), postResponse: script('postResponse') }, version: (existing?.version ?? 0) + 1 }, existing?.version);
             }
-            else if (existing.name !== r.name || JSON.stringify(existing.body) !== JSON.stringify(r.body)) {
-                this.store.sqlite.saveRequest({
-                    ...existing,
-                    name: r.name,
-                    body: r.body,
-                    headers: r.headers,
-                    queryParams: r.queryParams,
-                    version: existing.version + 1,
-                });
-            }
-        }
-        pr.status = 'merged';
-        this.pullRequests.set(pr.id, pr);
-        return pr;
+            // Target-only requests remain available; the diff lists removals for manual review.
+            review.status = 'merged';
+            this.store.sqlite.saveCollectionReview(review);
+            return review;
+        });
     }
     listCatalog(req) {
-        return { items: this.store.sqlite.listCatalogEntries(req.authUser.organisationId) };
+        return { items: this.store.sqlite.listCatalogEntries(req.authUser.organisationId), imports: this.store.sqlite.listCatalogUpdates(req.authUser.organisationId) };
+    }
+    importCatalogEntry(req, id, rawBody) {
+        const body = z.object({ workspaceId: z.string() }).parse(rawBody);
+        const publication = this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(entry => entry.collectionId === id);
+        if (!publication)
+            throw new NotFoundException({ code: 'CATALOG_NOT_FOUND', message: 'Published API not found' });
+        return this.store.sqlite.transaction(() => { const collection = this.forkCollection(req, id, body); this.store.sqlite.recordCatalogImport(collection.id, id, req.authUser.organisationId, publication.version, publication.publishedAt); return collection; });
     }
     previewCatalog(req, id) {
         const entry = this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id);
@@ -724,17 +769,63 @@ let WorkspaceController = class WorkspaceController {
             throw new NotFoundException({ code: 'CATALOG_NOT_FOUND', message: 'Published API not found' });
         return { ...entry, requests: this.store.sqlite.listRequests(id).map(item => ({ name: item.name, method: item.method, protocol: item.protocol, bodyMode: item.body.mode, authType: item.auth.type })), variables: collection.variables.map(item => ({ key: item.key, isSecret: item.isSecret })) };
     }
-    publishToCatalog(req, id) {
+    publishToCatalog(req, id, rawBody) {
         const col = this.store.getCollectionForOrg(id, req.authUser.organisationId);
         if (!col)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-        this.store.sqlite.publishCatalogEntry(id, req.authUser.organisationId, req.authUser.email);
+        const metadata = rawBody === undefined ? undefined : z.object({ owner: z.string().trim().max(200).default(req.authUser.email), lifecycle: z.enum(['draft', 'active', 'deprecated']).default('active'), version: z.string().trim().min(1).max(50).default('1.0.0'), tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]) }).parse(rawBody);
+        this.store.sqlite.publishCatalogEntry(id, req.authUser.organisationId, req.authUser.email, metadata);
         return this.store.sqlite.listCatalogEntries(req.authUser.organisationId).find(item => item.collectionId === id);
     }
     unpublishCatalog(req, id) {
         if (!this.store.getCollectionForOrg(id, req.authUser.organisationId))
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         return { deleted: this.store.sqlite.unpublishCatalogEntry(id, req.authUser.organisationId) };
+    }
+    listManagedSecrets(req, workspaceId) {
+        if (!this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return { configured: Boolean(process.env.MASTER_KEY_ENCRYPTION_KEY), items: this.store.sqlite.listManagedSecrets(workspaceId, req.authUser.userId).map(secret => ({ id: secret.id, name: secret.name, scope: secret.ownerId ? 'personal' : 'team', reference: `vault://${secret.ownerId ? 'personal' : 'team'}/${secret.name}`, origins: JSON.parse(secret.originsJson), version: secret.version, updatedAt: secret.updatedAt })) };
+    }
+    saveManagedSecret(req, workspaceId, rawBody) {
+        if (!this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const body = z.object({ name: z.string().regex(/^[A-Za-z0-9_.-]{1,100}$/), scope: z.enum(['personal', 'team']), value: z.string().min(1).max(16384), origins: z.array(z.string().url().refine(value => { try {
+                const url = new URL(value);
+                return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
+            }
+            catch {
+                return false;
+            } }, 'Enter an exact HTTP or HTTPS origin without a path or credentials.')).min(1).max(20) }).parse(rawBody);
+        if (body.scope === 'team' && !['OWNER', 'ADMIN', 'EDITOR'].includes(req.authUser.role))
+            throw new ForbiddenException({ code: 'TEAM_SECRET_ROLE_REQUIRED', message: 'Editors manage shared team secrets.' });
+        if (!process.env.MASTER_KEY_ENCRYPTION_KEY)
+            throw new BadRequestException({ code: 'VAULT_NOT_CONFIGURED', message: 'Configure MASTER_KEY_ENCRYPTION_KEY on the backend before saving secrets.' });
+        const ownerId = body.scope === 'personal' ? req.authUser.userId : '';
+        this.store.sqlite.saveManagedSecret({ id: newId('secret'), workspaceId, ownerId, name: body.name, ciphertext: sealSecret(body.value, secretContext(workspaceId, ownerId, body.name)), origins: [...new Set(body.origins.map(origin => new URL(origin).origin))] });
+        this.store.recordAudit({ organisationId: req.authUser.organisationId, actorId: req.authUser.userId, action: 'vault.secret.rotated', resourceType: 'workspace', resourceId: workspaceId, metadata: {} });
+        return { saved: true };
+    }
+    deleteManagedSecret(req, workspaceId, id) {
+        if (!this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const secret = this.store.sqlite.listManagedSecrets(workspaceId, req.authUser.userId).find(item => item.id === id);
+        if (!secret)
+            throw new NotFoundException({ code: 'SECRET_NOT_FOUND', message: 'Secret not found' });
+        if (!secret.ownerId && !['OWNER', 'ADMIN', 'EDITOR'].includes(req.authUser.role))
+            throw new ForbiddenException({ code: 'TEAM_SECRET_ROLE_REQUIRED', message: 'Editors manage shared team secrets.' });
+        return { deleted: this.store.sqlite.deleteManagedSecret(id, workspaceId) };
+    }
+    resolveManagedSecrets(req, workspaceId, rawBody) {
+        if (!this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const body = z.object({ references: z.array(z.string().max(200)).max(100), targetUrl: z.string().url().max(8192) }).parse(rawBody);
+        const target = new URL(body.targetUrl);
+        if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password)
+            throw new BadRequestException({ code: 'INVALID_TARGET', message: 'Use an HTTP or HTTPS target without URL credentials.' });
+        const values = [...new Set(body.references)].map(reference => { const secret = resolveManagedSecret(this.store.sqlite, workspaceId, req.authUser.userId, reference); if (!secret.origins.includes(target.origin))
+            throw new ForbiddenException({ code: 'SECRET_ORIGIN_BLOCKED', message: 'A runtime secret is restricted to another API origin.' }); return { reference, value: secret.value }; });
+        return { values };
     }
     async syncExternalVault(req, workspaceId, rawBody) {
         const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
@@ -761,8 +852,18 @@ let WorkspaceController = class WorkspaceController {
             vaultName: z.string().optional(),
             projectId: z.string().optional(),
             targetEnvironmentId: z.string().optional(),
+            storeAsReferences: z.boolean().default(false),
+            targetOrigins: z.array(z.string().url().refine(value => { try {
+                const url = new URL(value);
+                return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash && url.pathname === '/';
+            }
+            catch {
+                return false;
+            } })).max(20).default([]),
         })
             .parse(rawBody);
+        if (body.storeAsReferences && (!body.targetOrigins.length || !process.env.MASTER_KEY_ENCRYPTION_KEY))
+            throw new BadRequestException({ code: 'VAULT_REFERENCE_CONFIG', message: 'Configure the backend encryption key and at least one allowed API origin before syncing references.' });
         let rawKv = {};
         if (body.provider === 'aws-secrets-manager') {
             const region = body.region?.trim() || 'us-east-1';
@@ -788,7 +889,7 @@ let WorkspaceController = class WorkspaceController {
                 target: 'secretsmanager.GetSecretValue',
                 body: payload,
             });
-            const res = await fetch(endpoint, { method: 'POST', headers, body: payload });
+            const res = await fetchVault(endpoint, { method: 'POST', headers, body: payload });
             if (!res.ok) {
                 throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `AWS Secrets Manager returned HTTP ${res.status}` });
             }
@@ -813,7 +914,7 @@ let WorkspaceController = class WorkspaceController {
             }
             const endpoint = body.url ||
                 `https://${encodeURIComponent(vaultName)}.vault.azure.net/secrets/${encodeURIComponent(secretName)}?api-version=7.4`;
-            const res = await fetch(endpoint, {
+            const res = await fetchVault(endpoint, {
                 headers: { Authorization: `Bearer ${body.token}`, Accept: 'application/json' },
             });
             if (!res.ok) {
@@ -843,7 +944,7 @@ let WorkspaceController = class WorkspaceController {
             }
             const endpoint = body.url ||
                 `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/secrets/${encodeURIComponent(secretName)}/versions/latest:access`;
-            const res = await fetch(endpoint, {
+            const res = await fetchVault(endpoint, {
                 headers: { Authorization: `Bearer ${body.token}`, Accept: 'application/json' },
             });
             if (!res.ok) {
@@ -876,7 +977,7 @@ let WorkspaceController = class WorkspaceController {
             const headers = { Accept: 'application/json' };
             if (body.token)
                 headers['X-Vault-Token'] = body.token;
-            const res = await fetch(parsedUrl.toString(), { headers });
+            const res = await fetchVault(parsedUrl.toString(), { headers });
             if (!res.ok) {
                 throw new NotFoundException({ code: 'VAULT_FETCH_FAILED', message: `Vault returned HTTP ${res.status}` });
             }
@@ -889,30 +990,47 @@ let WorkspaceController = class WorkspaceController {
         const existingEnvs = this.store.sqlite.listEnvironments(ws.id);
         const targetEnv = (body.targetEnvironmentId ? existingEnvs.find((e) => e.id === body.targetEnvironmentId) : null) ??
             existingEnvs.find((e) => e.name === 'Vault Secrets');
-        const vars = targetEnv ? [...targetEnv.variables] : [];
-        const syncedKeys = [];
-        for (const [k, v] of Object.entries(rawKv ?? {})) {
-            if (v === null || v === undefined || typeof v === 'object')
-                continue;
-            syncedKeys.push(k);
-            const idx = vars.findIndex((item) => item.key === k);
-            const nextEntry = { id: idx >= 0 ? vars[idx].id : newId('evar'), key: k, value: String(v), enabled: true, isSecret: true };
-            if (idx >= 0)
-                vars[idx] = nextEntry;
-            else
-                vars.push(nextEntry);
-        }
-        const saved = this.store.sqlite.saveEnvironment({
-            id: targetEnv?.id ?? newId('env'),
-            workspaceId: ws.id,
-            name: targetEnv?.name ?? 'Vault Secrets',
-            isActive: targetEnv?.isActive ?? false,
-            variables: vars,
-            version: (targetEnv?.version ?? 0) + 1,
+        return this.store.sqlite.transaction(() => {
+            const vars = targetEnv ? [...targetEnv.variables] : [];
+            const syncedKeys = [];
+            for (const [k, v] of Object.entries(rawKv ?? {})) {
+                if (v === null || v === undefined || typeof v === 'object')
+                    continue;
+                syncedKeys.push(k);
+                const idx = vars.findIndex((item) => item.key === k);
+                const referenceName = `imported_${k.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60)}_${createHash('sha256').update(`${body.provider}:${k}`).digest('hex').slice(0, 12)}`;
+                if (body.storeAsReferences)
+                    this.saveManagedSecret(req, ws.id, { name: referenceName, scope: 'team', value: String(v), origins: body.targetOrigins });
+                const nextEntry = { id: idx >= 0 ? vars[idx].id : newId('evar'), key: k, value: body.storeAsReferences ? '' : String(v), enabled: true, isSecret: true, ...(body.storeAsReferences ? { secretRef: `vault://team/${referenceName}` } : {}) };
+                if (idx >= 0)
+                    vars[idx] = nextEntry;
+                else
+                    vars.push(nextEntry);
+            }
+            const saved = this.store.sqlite.saveEnvironment({
+                id: targetEnv?.id ?? newId('env'),
+                workspaceId: ws.id,
+                name: targetEnv?.name ?? 'Vault Secrets',
+                isActive: targetEnv?.isActive ?? false,
+                variables: vars,
+                version: (targetEnv?.version ?? 0) + 1,
+            });
+            return { provider: body.provider, environmentId: saved.id, syncedKeys, storedAsReferences: body.storeAsReferences };
         });
-        return { provider: body.provider, environmentId: saved.id, syncedKeys };
     }
     // --- P8-01: OpenAPI Spec Designer ---
+    getDesignRules(req, id) {
+        if (!this.store.getWorkspaceForOrg(id, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        return { rules: this.store.sqlite.getDesignRules(id) };
+    }
+    saveDesignRules(req, id, rawBody) {
+        if (!this.store.getWorkspaceForOrg(id, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+        const rules = DesignRulesSchema.parse(rawBody);
+        this.store.sqlite.saveDesignRules(id, rules);
+        return { rules };
+    }
     listSpecs(req, workspaceId) {
         const wsId = workspaceId ?? 'ws-default';
         const ws = this.store.getWorkspaceForOrg(wsId, req.authUser.organisationId);
@@ -998,7 +1116,31 @@ let WorkspaceController = class WorkspaceController {
         if (!spec || !this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId))
             throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
         const body = z.object({ content: z.string().max(2_000_000) }).parse(rawBody);
-        return reviewSpecChanges(spec.content, body.content);
+        const baseline = this.store.sqlite.getSpecBaseline(spec.id);
+        const review = reviewSpecChanges(baseline?.content ?? spec.content, body.content, this.store.sqlite.getDesignRules(spec.workspaceId));
+        const requests = this.store.sqlite.listCollections(spec.workspaceId).flatMap(collection => this.store.sqlite.listRequests(collection.id));
+        const affectedRequests = affectedRequestsForSpec(review.changes, requests);
+        return { ...review, baseline: baseline ? { kind: 'approved', version: baseline.version, approvedBy: baseline.approvedBy } : { kind: 'saved', version: spec.version }, affectedRequests };
+    }
+    getSpecBaseline(req, id) {
+        const spec = this.store.sqlite.getApiSpec(id);
+        if (!spec || !this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        return { baseline: this.store.sqlite.getSpecBaseline(id) ?? null };
+    }
+    approveSpecBaseline(req, id, rawBody) {
+        const spec = this.store.sqlite.getApiSpec(id);
+        if (!spec || !this.store.getWorkspaceForOrg(spec.workspaceId, req.authUser.organisationId))
+            throw new NotFoundException({ code: 'SPEC_NOT_FOUND', message: 'Spec not found' });
+        const body = z.object({ expectedVersion: z.number().int().positive() }).parse(rawBody);
+        if (body.expectedVersion !== spec.version)
+            throw new ConflictException({ code: 'SPEC_VERSION_CONFLICT', message: 'Reload the specification before approving its baseline.' });
+        if (!validateAndOutlineOpenApi(spec.content).valid)
+            throw new BadRequestException({ code: 'INVALID_SPEC', message: 'Fix validation errors before approving a release baseline.' });
+        if (!reviewSpecChanges(spec.content, spec.content, this.store.sqlite.getDesignRules(spec.workspaceId)).gate.passed)
+            throw new BadRequestException({ code: 'DESIGN_RULES_FAILED', message: 'Resolve workspace design-rule errors before approving this baseline.' });
+        this.store.recordAudit({ organisationId: req.authUser.organisationId, actorId: req.authUser.userId, action: 'spec.baseline.approved', resourceType: 'spec', resourceId: id, metadata: { version: spec.version } });
+        return this.store.sqlite.approveSpecBaseline(spec, req.authUser.email);
     }
     syncSpecToCollection(req, id) {
         const spec = this.store.sqlite.getApiSpec(id);
@@ -1857,6 +1999,35 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "createCollectionPr", null);
 __decorate([
+    Post('pull-requests/:prId/comments'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('prId')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "commentCollectionPr", null);
+__decorate([
+    Post('pull-requests/:prId/approve'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('prId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "approveCollectionPr", null);
+__decorate([
+    Post('pull-requests/:prId/ci'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('prId')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "recordCollectionPrCi", null);
+__decorate([
     Post('pull-requests/:prId/merge'),
     RequireRole('EDITOR'),
     __param(0, Req()),
@@ -1873,6 +2044,16 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "listCatalog", null);
 __decorate([
+    Post('catalog/:id/import'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "importCatalogEntry", null);
+__decorate([
     Get('catalog/:id'),
     __param(0, Req()),
     __param(1, Param('id')),
@@ -1885,8 +2066,9 @@ __decorate([
     RequireRole('EDITOR'),
     __param(0, Req()),
     __param(1, Param('id')),
+    __param(2, Body()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "publishToCatalog", null);
 __decorate([
@@ -1899,6 +2081,46 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "unpublishCatalog", null);
 __decorate([
+    Get('workspaces/:id/vault'),
+    Header('Cache-Control', 'no-store'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "listManagedSecrets", null);
+__decorate([
+    Post('workspaces/:id/vault'),
+    RequireRole('TESTER'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "saveManagedSecret", null);
+__decorate([
+    Delete('workspaces/:id/vault/:secretId'),
+    RequireRole('TESTER'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Param('secretId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "deleteManagedSecret", null);
+__decorate([
+    Post('workspaces/:id/vault/resolve'),
+    RequireRole('TESTER'),
+    Header('Cache-Control', 'no-store'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "resolveManagedSecrets", null);
+__decorate([
     Post('workspaces/:id/vault/sync'),
     RequireRole('EDITOR'),
     __param(0, Req()),
@@ -1908,6 +2130,24 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", Promise)
 ], WorkspaceController.prototype, "syncExternalVault", null);
+__decorate([
+    Get('workspaces/:id/design-rules'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "getDesignRules", null);
+__decorate([
+    Put('workspaces/:id/design-rules'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "saveDesignRules", null);
 __decorate([
     Get('specs'),
     __param(0, Req()),
@@ -1967,6 +2207,24 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "reviewSpec", null);
+__decorate([
+    Get('specs/:id/baseline'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "getSpecBaseline", null);
+__decorate([
+    Post('specs/:id/baseline'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "approveSpecBaseline", null);
 __decorate([
     Post('specs/:id/sync-collection'),
     RequireRole('EDITOR'),

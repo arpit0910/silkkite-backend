@@ -1,3 +1,4 @@
+import { executionLookup } from './egress.js';
 import http from 'node:http';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
@@ -74,7 +75,7 @@ function shouldUseNodeHttp(headers, settings) {
     }
     return false;
 }
-async function dispatchWithNodeHttp(url, method, headers, body, settings, signal, clientCert) {
+async function dispatchWithNodeHttp(url, method, headers, body, settings, signal, enforceDnsPolicy, clientCert) {
     const start = performance.now();
     let dnsMs = null;
     let connectMs = null;
@@ -103,7 +104,8 @@ async function dispatchWithNodeHttp(url, method, headers, body, settings, signal
         }
         const reqOptions = {
             protocol: url.protocol,
-            hostname: url.hostname,
+            hostname: url.hostname.replace(/^\[|\]$/g, ''),
+            ...(enforceDnsPolicy ? { lookup: executionLookup } : {}),
             port: url.port || (isHttps ? 443 : 80),
             path: `${url.pathname}${url.search}`,
             method,
@@ -206,10 +208,11 @@ async function dispatchWithNodeHttp(url, method, headers, body, settings, signal
         req.end();
     });
 }
-async function dispatchWithUndici(url, method, headers, body, settings, signal) {
+async function dispatchWithUndici(url, method, headers, body, settings, signal, enforceDnsPolicy) {
     const start = performance.now();
     const dispatcher = new UndiciAgent({
         connect: {
+            ...(enforceDnsPolicy ? { lookup: executionLookup } : {}),
             rejectUnauthorized: settings.verifyTls,
             timeout: settings.timeoutMs,
         },
@@ -370,8 +373,8 @@ export class HttpProtocolAdapter {
                 const maxRetries = Math.min(5, Math.max(0, request.settings.retryCount ?? 0));
                 const retryDelayMs = Math.min(30_000, Math.max(100, request.settings.retryDelayMs ?? 500));
                 const dispatchOnce = () => useNodeHttp
-                    ? dispatchWithNodeHttp(currentUrl, currentMethod, hopHeaders, currentBody, request.settings, context.signal, matchedCert)
-                    : dispatchWithUndici(currentUrl, currentMethod, hopHeaders, currentBody, request.settings, context.signal);
+                    ? dispatchWithNodeHttp(currentUrl, currentMethod, hopHeaders, currentBody, request.settings, context.signal, context.executionMode !== 'local-agent', matchedCert)
+                    : dispatchWithUndici(currentUrl, currentMethod, hopHeaders, currentBody, request.settings, context.signal, context.executionMode !== 'local-agent');
                 let attempt = 0;
                 while (true) {
                     try {

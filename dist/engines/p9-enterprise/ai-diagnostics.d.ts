@@ -1,5 +1,21 @@
 import { z } from 'zod';
 export declare const AiDiagnosticsSchema: z.ZodObject<{
+    previousSuccess: z.ZodOptional<z.ZodObject<{
+        statusCode: z.ZodNumber;
+        totalMs: z.ZodNumber;
+        byteCount: z.ZodNumber;
+        executionMode: z.ZodEnum<["backend-runner", "browser-direct", "local-agent", "remote-runner", "cli"]>;
+    }, "strip", z.ZodTypeAny, {
+        statusCode: number;
+        totalMs: number;
+        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+        byteCount: number;
+    }, {
+        statusCode: number;
+        totalMs: number;
+        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+        byteCount: number;
+    }>>;
     method: z.ZodString;
     executionMode: z.ZodEnum<["backend-runner", "browser-direct", "local-agent", "remote-runner", "cli"]>;
     statusCode: z.ZodNullable<z.ZodNumber>;
@@ -18,9 +34,15 @@ export declare const AiDiagnosticsSchema: z.ZodObject<{
     statusCode: number | null;
     totalMs: number;
     executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+    failedAssertions: number;
     localTarget: boolean;
     hasAuth: boolean;
-    failedAssertions: number;
+    previousSuccess?: {
+        statusCode: number;
+        totalMs: number;
+        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+        byteCount: number;
+    } | undefined;
     errorCode?: string | undefined;
     errorCategory?: string | undefined;
 }, {
@@ -30,9 +52,15 @@ export declare const AiDiagnosticsSchema: z.ZodObject<{
     statusCode: number | null;
     totalMs: number;
     executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+    failedAssertions: number;
     localTarget: boolean;
     hasAuth: boolean;
-    failedAssertions: number;
+    previousSuccess?: {
+        statusCode: number;
+        totalMs: number;
+        executionMode: "browser-direct" | "backend-runner" | "local-agent" | "remote-runner" | "cli";
+        byteCount: number;
+    } | undefined;
     errorCode?: string | undefined;
     errorCategory?: string | undefined;
 }>;

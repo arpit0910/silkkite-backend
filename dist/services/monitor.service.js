@@ -10,6 +10,9 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { runRemoteMonitor } from './remote-monitor.js';
+import { createManagedSecretProvider } from './managed-vault.js';
+import { evaluateMonitorAlert } from './monitor-policy.js';
 import { ConflictException, Inject, Injectable } from '@nestjs/common';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 import { newId } from '../auth/session.js';
@@ -68,26 +71,42 @@ let MonitorService = class MonitorService {
             if (!workspace || !collection || collection.workspaceId !== workspace.id)
                 throw new Error('Monitor collection unavailable');
             const environment = this.store.sqlite.listEnvironments(workspace.id).find(item => item.isActive);
-            const summary = await runCollection({ runId: newId('mrun'), requests: this.store.sqlite.listRequests(collection.id),
-                workspaceAuth: workspace.defaultAuth, collectionAuth: collection.auth,
-                scopes: { collection: collection.variables, environment: environment?.variables ?? [] },
-                signal: controller.signal, allowUrlHost: validateExecutionTarget });
-            status = summary.status === 'completed' && summary.failedRequests === 0 && summary.failedAssertions === 0 ? 'completed' : 'failed';
+            const state = this.store.sqlite.getMonitorPolicy(id), requests = this.store.sqlite.listRequests(collection.id);
+            let summary;
+            try {
+                summary = state.policy.runnerId ? await runRemoteMonitor(this.store.sqlite, workspace.id, collection.id, requests.map(request => request.id), state.policy, controller.signal) : await runCollection({ secretRuntime: () => createManagedSecretProvider(this.store.sqlite, workspace.id, ''), runId: newId('mrun'), requests,
+                    workspaceAuth: workspace.defaultAuth, collectionAuth: collection.auth,
+                    scopes: { collection: collection.variables, environment: environment?.variables ?? [] },
+                    signal: controller.signal, allowUrlHost: validateExecutionTarget });
+            }
+            catch {
+                const now = new Date().toISOString();
+                summary = { runId: newId('mrun'), status: 'failed', totalIterations: 1, totalRequests: requests.length, passedRequests: 0, failedRequests: Math.max(1, requests.length), totalAssertions: 0, passedAssertions: 0, failedAssertions: 0, items: [], startedAt: now, finishedAt: now };
+            }
+            const implicitFailures = summary.items.filter(item => !item.result.assertions.length && (item.result.statusCode === null || item.result.statusCode < 200 || item.result.statusCode >= 400)).length;
+            status = summary.status === 'completed' && summary.totalRequests > 0 && summary.failedRequests === 0 && summary.failedAssertions === 0 && implicitFailures === 0 ? 'completed' : 'failed';
+            const decision = evaluateMonitorAlert(state.policy, state, status === 'failed');
             let alertDispatched = false;
-            if (status === 'failed' && monitor.alertWebhookUrl) {
+            if (decision.maintenance)
+                alertStatus = 'maintenance';
+            else if (decision.event && monitor.alertWebhookUrl) {
                 try {
                     await validateExecutionTarget(new URL(monitor.alertWebhookUrl));
                     const response = await fetch(monitor.alertWebhookUrl, { method: 'POST', redirect: 'error',
                         headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(10_000),
-                        body: JSON.stringify({ text: `SilkKite monitor "${monitor.name}" failed.`, monitorId: id,
-                            status, failedRequests: summary.failedRequests, failedAssertions: summary.failedAssertions }) });
+                        body: JSON.stringify({ text: `SilkKite monitor ${decision.event === 'recovery' ? 'recovered' : 'failed'}.`, monitorId: id,
+                            event: decision.event, status, consecutiveFailures: decision.failures, failedRequests: Math.max(summary.failedRequests, implicitFailures), failedAssertions: summary.failedAssertions }) });
                     alertDispatched = response.ok;
-                    alertStatus = response.ok ? 'delivered' : `failed (HTTP ${response.status})`;
+                    alertStatus = response.ok ? `delivered${decision.event === 'recovery' ? ' (recovery)' : ''}` : `failed (HTTP ${response.status})`;
                 }
                 catch {
                     alertStatus = 'failed';
                 }
             }
+            else if (status === 'failed')
+                alertStatus = decision.failures < state.policy.failureThreshold ? 'awaiting confirmation' : 'grouped';
+            this.store.sqlite.updateMonitorIncident(id, decision.failures, alertDispatched ? decision.event === 'failure' : decision.incidentOpen, alertDispatched ? new Date().toISOString() : state.lastNotifiedAt);
+            this.store.sqlite.recordMonitorSample(id, status, Date.parse(summary.finishedAt) - Date.parse(summary.startedAt), Math.max(summary.failedRequests, implicitFailures), summary.failedAssertions);
             return { monitorId: id, summary, alertDispatched };
         }
         finally {

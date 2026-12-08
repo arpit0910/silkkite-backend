@@ -80,7 +80,7 @@ describe('spec design review, diagnostics and catalog templates', () => {
     try {
       const path = join(dir, 'db.sqlite');
       const { store } = fixture(path); store.onModuleDestroy(); stores.splice(stores.indexOf(store), 1);
-      const old = new DatabaseSync(path); old.exec('DROP TABLE catalog_publications; DELETE FROM schema_migrations WHERE version = 16'); old.close();
+      const old = new DatabaseSync(path); old.exec('DROP TABLE catalog_publications; DROP TABLE design_rules; DROP TABLE catalog_imports; DROP TABLE managed_secrets; DROP TABLE organisation_audit; DROP TABLE spec_baselines; DROP TABLE collection_reviews; DROP TABLE monitor_policies; DROP TABLE monitor_samples; DELETE FROM schema_migrations WHERE version >= 16'); old.close();
       for (let index = 0; index < 2; index++) {
         const next = new ControlPlaneStore(path);
         expect(next.sqlite.getCollection('col-a')?.variables[0]?.value).toBe('secret-sentinel');

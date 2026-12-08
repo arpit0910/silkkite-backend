@@ -11,26 +11,57 @@ export declare const AccessControlInputSchema: z.ZodObject<{
         token: z.ZodDefault<z.ZodString>;
         tokenVariable: z.ZodOptional<z.ZodString>;
         expected: z.ZodEnum<["allow", "deny"]>;
+        pathVariables: z.ZodOptional<z.ZodEffects<z.ZodRecord<z.ZodString, z.ZodString>, Record<string, string>, Record<string, string>>>;
+        expectedJson: z.ZodOptional<z.ZodObject<{
+            path: z.ZodEffects<z.ZodString, string, string>;
+            equals: z.ZodUnion<[z.ZodString, z.ZodNumber, z.ZodBoolean, z.ZodNull]>;
+        }, "strip", z.ZodTypeAny, {
+            path: string;
+            equals: string | number | boolean | null;
+        }, {
+            path: string;
+            equals: string | number | boolean | null;
+        }>>;
     }, "strip", z.ZodTypeAny, {
         expected: "allow" | "deny";
         token: string;
         name: string;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }, {
         expected: "allow" | "deny";
         name: string;
         token?: string | undefined;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }>, "many">, {
         expected: "allow" | "deny";
         token: string;
         name: string;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }[], {
         expected: "allow" | "deny";
         name: string;
         token?: string | undefined;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }[]>;
 }, "strip", z.ZodTypeAny, {
     requestId: string;
@@ -40,6 +71,11 @@ export declare const AccessControlInputSchema: z.ZodObject<{
         token: string;
         name: string;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }[];
     environmentId?: string | undefined;
 }, {
@@ -50,6 +86,11 @@ export declare const AccessControlInputSchema: z.ZodObject<{
         name: string;
         token?: string | undefined;
         tokenVariable?: string | undefined;
+        pathVariables?: Record<string, string> | undefined;
+        expectedJson?: {
+            path: string;
+            equals: string | number | boolean | null;
+        } | undefined;
     }[];
     environmentId?: string | undefined;
 }>;
@@ -58,6 +99,11 @@ export declare function resolveAccessIdentities(identities: z.infer<typeof Acces
     token: string;
     name: string;
     tokenVariable?: string | undefined;
+    pathVariables?: Record<string, string> | undefined;
+    expectedJson?: {
+        path: string;
+        equals: string | number | boolean | null;
+    } | undefined;
 }[];
 export interface AccessControlReport {
     requestId: string;

@@ -1,4 +1,4 @@
-import type { AuthConfig, RequestDefinition, RunResult } from '../../contracts/index.js';
+import type { AuthConfig, RequestDefinition, RunResult, SecretProvider } from '../../contracts/index.js';
 import type { ScopedVariableMap } from '../variable-engine/index.js';
 export declare const MAX_RUNNER_ITERATIONS = 100;
 export interface CollectionRunItem {
@@ -26,6 +26,10 @@ export declare function parseIterationData(format: 'json' | 'csv', content: stri
 export declare function runCollection(params: {
     runId: string;
     requests: RequestDefinition[];
+    secretRuntime?: () => {
+        provider: SecretProvider;
+        checkTarget: (url: URL) => void;
+    };
     setupRequest?: RequestDefinition;
     cleanupRequest?: RequestDefinition;
     scopes?: Omit<ScopedVariableMap, 'iterationData'>;

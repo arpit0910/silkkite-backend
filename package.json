@@ -6,7 +6,8 @@
   "packageManager": "pnpm@12.16.1",
   "main": "./dist/main.js",
   "bin": {
-    "postpecker": "./dist/cli-run.js"
+    "postpecker": "./dist/cli-run.js",
+    "silkkite-agent": "./dist/cli-agent.js"
   },
   "scripts": {
     "dev": "tsx watch --env-file=.env src/main.ts",
@@ -24,7 +25,8 @@
     "db:seed": "node dist/cli-seed.js",
     "db:seed:admin": "node --env-file-if-exists=.env dist/cli-seed-admin.js",
     "db:seed:admin:dev": "node --env-file-if-exists=.env --import tsx src/cli-seed-admin.ts",
-    "cli:run": "node dist/cli-run.js"
+    "cli:run": "node dist/cli-run.js",
+    "package:agent": "node scripts/package-agent.mjs"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.11",
@@ -55,5 +57,14 @@
     "typescript": "^5.8.2",
     "typescript-eslint": "^8.26.1",
     "vitest": "^3.0.9"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "README.md",
+    "OPERATIONS.md"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
   }
 }

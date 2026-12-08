@@ -65,3 +65,73 @@ Distributed load tests allocate the exact requested VUs, execute pools concurren
 Remote worker supervision must POST `/api/v1/runners/:id/heartbeat?workspaceId=...` to the control plane every 30 seconds using an authorised token. A runner is offline after two minutes without a heartbeat; registration supplies the first heartbeat. Workers running in the same backend do not need network heartbeats. Use `/runners/:id?workspaceId=...` with DELETE to remove a retired worker. Worker responses are validated against the allocated VUs and request budget; missing samples or incompatible versions fail explicitly rather than producing partial statistics.
 
 Managed OAuth now resolves collection and workspace inheritance before refreshing in all execution modes. An explicit collection `none` setting blocks workspace inheritance. Logging out or cancelling during resolution/refresh prevents target execution.
+
+
+## Free professional workflows (migration 017)
+
+All workflows described here are available without a subscription gate. External AI providers, worker hosts and email infrastructure can have their own operating costs. Built-in request diagnosis does not require an AI provider.
+
+### Catalog and first request
+
+Catalog includes 14 starters: local health, CRUD, bearer, API key, basic authentication, OAuth client credentials, form login, file upload, pagination, webhook events, idempotent orders, conditional requests, GraphQL over HTTP and asynchronous jobs. Search, categories and device-local favorites narrow the list. Configure the base URL, collection name, resource path and selected operations before importing. Review the setup checklist and credential variable names. Imports open the first saved request; they never send it automatically. Team publications support owner, lifecycle, API version and tags. Imported team APIs retain source provenance and show update availability; each import remains an independent copy. Review and import an updated copy explicitly.
+
+### Specs release review
+
+Workspace administrators configure design rules and capture immutable, version-checked approved baselines. Review compares a draft to that approved baseline (or the saved version until one exists), including nested local schema references, security requirements and affected saved requests. Cyclic, external or advanced schemas can require manual review; this is conservative change guidance, not a complete compatibility proof.
+
+Download the current spec, approved baseline, rules and CI workflow. Put the draft at `specs/openapi.yaml`, the baseline at `specs/baseline.yaml` and rules at `design-rules.json`. Configure the trusted `SILKKITE_RUNNER_IMAGE` repository variable. The workflow reads the baseline and rules from the target branch, mounts inputs read-only and uploads a review report. Add `collection.json` for request impact mapping. It runs no API traffic or imported scripts. The CLI equivalent is:
+
+```sh
+node dist/cli-run.js check-spec specs/openapi.yaml --baseline specs/baseline.yaml --rules design-rules.json --collection collection.json --out-json reports/review.json
+```
+
+Exit codes are 0 for a passing gate, 1 for rejected changes/rules and 2 for invalid invocation/input. `--fail-on-warnings` also rejects warnings. Approving a baseline is an explicit administrator action; configure branch protection to require the CI result before merging.
+
+### Managed runtime secrets
+
+Configure and securely back up a stable `MASTER_KEY_ENCRYPTION_KEY`. Workspace Settings stores personal or team secrets encrypted with AES-256-GCM and exact allowed HTTP(S) origins. Metadata lists never reveal stored values. Rotate by saving the same scope and name again. `vault://personal/name` is account-specific; `vault://team/name` is workspace-shared. Use the reference in a secret variable with an empty saved value. The UI can add a reference to this device's workspace globals.
+
+Execution-authorized users and trusted execution agents can access runtime plaintext; this is encrypted storage and controlled execution, not a promise to hide a team secret from team members allowed to run it. Browser Direct and Local Agent resolve immediately before sending, disable redirects and redact runtime values from console records. Backend execution checks allowed origins on every hop and redacts managed values in persisted history. Keep secrets out of manually authored scripts and example bodies. Schedules have no personal identity and resolve only team references. All active references must permit the target origin.
+
+External Vault Sync optionally stores fetched values as encrypted team references instead of environment plaintext. Supply allowed target origins and enable that option explicitly. The legacy sync mode continues to copy values into environment variables. Vault fetches obey backend egress policy, reject redirects, and have a 10-second/2-MB response bound. No external vault credentials are retained by the sync form after success or close.
+
+### Monitor history and private execution
+
+History & alerts shows the latest 100 checks (up to 500 retained), pass rate, p95 collection duration and failure counts. New monitors default to two consecutive failures, a 60-minute repeat notification cooldown and recovery notifications. Older monitors without a saved policy keep immediate-failure notifications until edited. Maintenance mutes notifications while checks continue. Failed webhook deliveries are retried on subsequent eligible checks. HTTP errors without an explicit passing assertion and empty collections fail health checks.
+
+A private execution location is a registered compatible backend worker with matching collection/request IDs, variables, script approvals and credentials. Send heartbeats every 30 seconds. Configure its exact origin in `REMOTE_RUNNER_ALLOWED_ORIGINS` and allow the host through normal egress policy. Set a team `runnerTokenRef` restricted to the worker origin, or the backend-only `REMOTE_RUNNER_SERVICE_TOKEN`. That token must authorize the worker's collection run endpoint. No worker infrastructure or private network tunnel is provisioned automatically. Dispatch rejects redirects, times out after 110 seconds and accepts bounded, validated body-free summaries.
+
+### Durable reviews and audit
+
+Collection reviews, comments, independent approvals, CI reports and organization audit events survive backend restarts. A review captures source and target fingerprints. An Editor or administrator other than the author must approve; changes to either collection invalidate merging and require a fresh review. A recorded pending or failed CI result blocks merge. CI status is explicitly reported by an authorized team member/API caller; it is not automatically verified against a Git provider. Merge is transactional, preserves target-only requests and quarantines new or changed scripts. Deletions remain an explicit manual decision. Organization audit records omit payload values and retain up to 10,000 events; this is not an immutable external audit archive.
+
+### Diagnostics and security checks
+
+AI diagnosis compares a failure with the last successful run's status, duration, size and execution mode in this browser session. Bodies and credentials are not included in that baseline. Generated assertions remain editable drafts requiring review and save. Signing out clears the baseline. Local access-control checks support per-identity path values and scalar JSON ownership expectations. Schema-driven negative checks require explicit authorization and a saved GET request; they establish an allowed baseline and send at most ten bounded invalid query cases. Reports omit bodies and tokens. Broad mutation fuzzing and complete authorization assurance still require dedicated security testing.
+
+Postman import reports unsupported script APIs, local files and transport options, and lists quarantined scripts. It imports repeated file fields but cannot read local file paths; reselect files in the body editor. Download the migration report and resolve its warnings before running an imported collection.
+
+### Portable local agent
+
+Build the backend, then run `npm run package:agent` before the frontend build. This writes a portable npm archive and SHA-256 checksum under the frontend's `public/downloads`. It excludes `.env`, databases and node_modules. Users need Node.js 22.18+ and npm to install it. It is an unsigned portable package, not a signed Windows/macOS installer; native signing and notarization require release certificates and platform-specific release infrastructure.
+
+The agent supports `silkkite-agent --help`, `--version`, `--check`, `--port`, repeated `--origin` and repeated `--allow-target`. The setup dialog checks protocol/software version and offers an explicit unauthenticated HEAD connectivity probe that strips query strings and returns only diagnostic metadata. Port conflicts print recovery guidance. A checksum detects accidental corruption; it does not replace release signing.
+
+### Migration and rollback
+
+Migration 017 adds tables for rules, baselines, encrypted secrets, monitor policies/samples, durable reviews, catalog import provenance and organization audit, plus catalog metadata columns. Existing accounts, requests, collections, credentials and earlier schemas are preserved. Take a verified backup before rollout and keep signing/encryption keys stable. An older application can ignore the additive tables/columns; the new workflows are unavailable on that older binary. Do not delete migration history or drop tables to roll back code. In-memory reviews from older process versions cannot be recovered retroactively. A database rollback requires the offline verified-backup procedure above.
+
+
+## Experience and security hardening — 2026-12-08
+
+SAML sign-in is disabled because the previous verifier did not authenticate complete signed identity assertions. Existing IdP settings are retained. On the first startup with a previously enabled SAML configuration, the server disables that setting, revokes affected team personal tokens and signs affected users out. Legacy sessions marked `saml-sso` are revoked as well. Repeated startups retain subsequent password sessions. Collections, requests, users and memberships are preserved. Use email/password or the configured OIDC integration; regenerate affected automation tokens after signing in. Review membership and ownership changes if this SAML endpoint was previously exposed. Deploy every API instance and worker together; an older server still running the unsafe verifier is not a safe rollback. Keep a verified backup, but do not restore insecure authentication configuration into a running old binary.
+
+Membership removals, role changes and SCIM deactivation now persist. Authorization reads the current saved role, so a stale login claim cannot restore a removed member. Administrators cannot grant or modify ownership; the last owner cannot be removed or demoted. SCIM cannot grant, change or remove owners. Session revocation is always enforced for sessions with an ID; the former `SINGLE_DEVICE_SESSION=false` opt-out no longer bypasses revocation. Real-time subscription/presence messages and outgoing hints recheck team membership, workspace ownership and session validity. Retired socket tunnel endpoints reject registration and direct users to the paired Local Agent.
+
+Personal tokens enforce `collections:read` and `runs:execute`. They can read supported workspace/collection/environment/history resources and execute/cancel supported runs, subject to the user's current role. They cannot create other tokens, manage teams, modify collections or directly resolve vault secrets. Unknown scopes are rejected on creation; reissue any old token with unsupported scopes. Use interactive account sign-in for administration.
+
+Production fetch connections and HTTP execution validate the DNS answer actually supplied to the socket. Private/link-local/multicast destinations remain blocked unless the operator explicitly permits private egress; the Local Agent keeps its separate host allowlist. Capture requests now use backend egress policy, reject redirects and browser-origin requests, time out after 10 seconds and cap requests at 64 KB/responses at 10 MB. Capture allows four concurrent forwards, ten active sessions and bounded retained sessions; abandoned recording expires after 30 minutes. Closing its UI stops the active capture on a best-effort basis, with expiry as the fallback. Capture is for a native HTTP client running on the backend machine or using that machine's loopback proxy; it is not a hosted tunnel to a developer's computer.
+
+Rate limiting uses Express's trusted client address rather than trusting caller-supplied `X-Forwarded-For`. Set `TRUST_PROXY_HOPS` to the exact number of trusted reverse proxies (0 by default, maximum 5). Restrict direct backend access when trusting a proxy. An incorrect hop count can identify all clients as one proxy or trust forged addresses.
+
+Metadata requests have a 30-second client deadline; explicitly long-running execution routes have an 11-minute upper bound in addition to server limits and cancellation controls. A timeout does not prove a write failed: refresh before repeating a save/import/run. Reads may retry transient errors once; authorization and validation failures are not automatically retried. Validation messages identify fields. Workspace failures and access denials provide retry/account-switch paths. Shared confirmation dialogs queue, support keyboard focus and cancel on session changes. Profile tokens clear on close/account switch and late responses cannot reveal a token in a different account. These changes were verified with isolated tests and local browser flows; they are not an external penetration-test certification.

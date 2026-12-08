@@ -99,11 +99,12 @@ export async function runCollection(params) {
             }
         };
         const execute = async (req, phase, step, onNextRequest) => {
+            const vault = params.secretRuntime?.();
             const result = await prepareAndExecuteHttpRequest({
                 runId: `${params.runId}-i${iterIdx + 1}-${phase}-${step}`,
                 request: req, scopes: { ...scopes, iterationData },
                 workspaceAuth: params.workspaceAuth, collectionAuth: params.collectionAuth,
-                executionMode: 'backend-runner', cookieJar, signal: params.signal, allowUrlHost: params.allowUrlHost,
+                executionMode: 'backend-runner', cookieJar, signal: params.signal, secretProvider: vault?.provider, allowUrlHost: async (url) => { vault?.checkTarget(url); await params.allowUrlHost?.(url); },
                 onNextRequest,
                 onScriptVariables: (updates) => {
                     applyVariables('collection', updates.collectionUpdates, updates.collectionUnsets);

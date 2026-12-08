@@ -20,7 +20,6 @@ let SyncGateway = class SyncGateway {
     server;
     presenceByWorkspace = new Map();
     tunnelSocketsByToken = new Map();
-    pendingTunnelRequests = new Map();
     constructor(store) {
         this.store = store;
     }
@@ -28,7 +27,7 @@ let SyncGateway = class SyncGateway {
         this.store.onSyncEvent((event) => {
             if (!this.server)
                 return;
-            this.server.to(`ws:${event.workspaceId}`).emit('sync:hint', {
+            void this.emitWorkspace(event.workspaceId, 'sync:hint', {
                 workspaceId: event.workspaceId,
                 sequence: event.sequence,
                 entityType: event.entityType,
@@ -46,7 +45,7 @@ let SyncGateway = class SyncGateway {
         if (rawToken) {
             user =
                 process.env.AUTH_MODE === 'oidc'
-                    ? await verifyOidcAccessToken(rawToken)
+                    ? (await verifyOidcAccessToken(rawToken)) ?? verifySessionToken(rawToken)
                     : verifySessionToken(rawToken);
         }
         else if (process.env.NODE_ENV !== 'production' &&
@@ -64,7 +63,7 @@ let SyncGateway = class SyncGateway {
             client.disconnect(true);
             return;
         }
-        if (user.sid && process.env.SINGLE_DEVICE_SESSION !== 'false') {
+        if (user.sid) {
             const activeSession = this.store.sqlite.getActiveSession(user.userId);
             if (!activeSession || activeSession.sessionId !== user.sid) {
                 client.disconnect(true);
@@ -72,15 +71,39 @@ let SyncGateway = class SyncGateway {
             }
         }
         client.data.authUser = user;
+        if (rawToken) {
+            try {
+                const body = JSON.parse(Buffer.from(rawToken.split('.')[1] || '', 'base64url').toString('utf8'));
+                if (typeof body.exp === 'number')
+                    client.data.authExpiresAt = body.exp * 1000;
+            }
+            catch {
+                client.disconnect(true);
+            }
+        }
+    }
+    activeUser(client) {
+        const user = client.data.authUser;
+        if (!user || client.data.authExpiresAt && client.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(user.organisationId, user.userId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid) {
+            client.disconnect(true);
+            return null;
+        }
+        return user;
     }
     async handleSubscribe(client, payload) {
-        const user = client.data.authUser;
+        const user = this.activeUser(client);
         if (!user || !payload?.workspaceId) {
             return { ok: false, code: 'UNAUTHORIZED' };
         }
         const ws = this.store.getWorkspaceForOrg(payload.workspaceId, user.organisationId);
         if (!ws) {
             return { ok: false, code: 'FORBIDDEN' };
+        }
+        const previous = client.data.workspaceId;
+        if (previous && previous !== ws.id) {
+            await client.leave(`ws:${previous}`);
+            this.presenceByWorkspace.get(previous)?.delete(client.id);
+            this.broadcastPresence(previous);
         }
         client.data.workspaceId = ws.id;
         await client.join(`ws:${ws.id}`);
@@ -100,18 +123,37 @@ let SyncGateway = class SyncGateway {
             this.tunnelSocketsByToken.delete(client.data.tunnelToken);
         }
     }
+    async emitWorkspace(workspaceId, event, payload) {
+        if (!this.server)
+            return;
+        try {
+            const sockets = await this.server.in(`ws:${workspaceId}`).fetchSockets();
+            for (const socket of sockets) {
+                const user = socket.data.authUser;
+                if (!user || socket.data.authExpiresAt && socket.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(user.organisationId, user.userId) || !this.store.getWorkspaceForOrg(workspaceId, user.organisationId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid)
+                    socket.disconnect(true);
+                else
+                    socket.emit(event, payload);
+            }
+        }
+        catch { /* A failed fanout must not bypass authorization or fail a saved change. */ }
+    }
     broadcastPresence(workspaceId) {
         if (!this.server)
             return;
         const entries = [...(this.presenceByWorkspace.get(workspaceId)?.values() ?? [])];
-        this.server.to(`ws:${workspaceId}`).emit('presence:state', { workspaceId, members: entries });
+        void this.emitWorkspace(workspaceId, 'presence:state', { workspaceId, members: entries });
     }
     handlePresenceFocus(client, payload) {
-        const user = client.data.authUser;
+        const user = this.activeUser(client);
         const wsId = payload?.workspaceId ?? client.data.workspaceId;
-        if (!user || !wsId)
+        if (!user || !wsId || !this.store.getWorkspaceForOrg(wsId, user.organisationId) || wsId !== client.data.workspaceId)
             return { ok: false };
-        client.data.workspaceId = wsId;
+        if (payload.requestId) {
+            const request = this.store.getRequestForOrg(payload.requestId, user.organisationId);
+            if (!request || request.workspaceId !== wsId)
+                return { ok: false };
+        }
         const map = this.presenceByWorkspace.get(wsId) ?? new Map();
         map.set(client.id, {
             socketId: client.id,
@@ -125,55 +167,8 @@ let SyncGateway = class SyncGateway {
         this.broadcastPresence(wsId);
         return { ok: true };
     }
-    // --- P9-07: WebSocket CLI Tunnel Relay ---
-    handleTunnelRegister(client, payload) {
-        if (!payload?.token)
-            return { ok: false };
-        client.data.tunnelToken = payload.token;
-        this.tunnelSocketsByToken.set(payload.token, client);
-        return { ok: true };
-    }
-    handleTunnelResponse(payload) {
-        const pending = this.pendingTunnelRequests.get(payload.requestId);
-        if (!pending)
-            return { ok: false };
-        this.pendingTunnelRequests.delete(payload.requestId);
-        if (payload.error) {
-            pending.reject(new Error(payload.error));
-        }
-        else {
-            pending.resolve({
-                statusCode: payload.statusCode,
-                headers: payload.headers ?? {},
-                bodyText: payload.bodyText ?? '',
-            });
-        }
-        return { ok: true };
-    }
-    async forwardViaTunnel(token, req) {
-        const socket = this.tunnelSocketsByToken.get(token);
-        if (!socket) {
-            throw new Error('Tunnel agent is not currently connected over WebSocket');
-        }
-        const requestId = `tunreq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => {
-                this.pendingTunnelRequests.delete(requestId);
-                reject(new Error('Tunnel agent timed out'));
-            }, 15_000);
-            this.pendingTunnelRequests.set(requestId, {
-                resolve: (r) => {
-                    clearTimeout(timer);
-                    resolve(r);
-                },
-                reject: (err) => {
-                    clearTimeout(timer);
-                    reject(err);
-                },
-            });
-            socket.emit('tunnel:request', { requestId, ...req });
-        });
-    }
+    handleTunnelRegister() { return { ok: false, code: 'LOCAL_AGENT_PAIRING_REQUIRED' }; }
+    handleTunnelResponse() { return { ok: false, code: 'LOCAL_AGENT_PAIRING_REQUIRED' }; }
 };
 __decorate([
     WebSocketServer(),
@@ -197,17 +192,14 @@ __decorate([
 ], SyncGateway.prototype, "handlePresenceFocus", null);
 __decorate([
     SubscribeMessage('tunnel:register'),
-    __param(0, ConnectedSocket()),
-    __param(1, MessageBody()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:paramtypes", []),
     __metadata("design:returntype", void 0)
 ], SyncGateway.prototype, "handleTunnelRegister", null);
 __decorate([
     SubscribeMessage('tunnel:response'),
-    __param(0, MessageBody()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object]),
+    __metadata("design:paramtypes", []),
     __metadata("design:returntype", void 0)
 ], SyncGateway.prototype, "handleTunnelResponse", null);
 SyncGateway = __decorate([

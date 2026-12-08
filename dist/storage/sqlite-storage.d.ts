@@ -1,3 +1,6 @@
+import { type DesignRules } from '../contracts/design-rules.js';
+import type { CollectionReview } from '../contracts/collection-review.js';
+import { type MonitorPolicy } from '../services/monitor-policy.js';
 import { type Collection, type Environment, type Folder, type RequestDefinition, type RunResult, type SavedExample, type SyncOperation, type Workspace } from '../contracts/index.js';
 export declare class ConflictError extends Error {
     readonly code = "VERSION_CONFLICT";
@@ -188,6 +191,8 @@ export declare class SqliteStorage {
         role: string;
         createdAt: string;
     }): void;
+    findOrgMemberRole(organisationId: string, userId: string): string | null;
+    deleteOrgMember(organisationId: string, id: string): void;
     listOrgMembers(): Array<{
         id: string;
         organisationId: string;
@@ -230,6 +235,30 @@ export declare class SqliteStorage {
     deleteInvitation(organisationId: string, id: string): boolean;
     configureMonitor(id: string, alertUrl: string | null): void;
     dueMonitorIds(now: string): string[];
+    getMonitorPolicy(id: string): {
+        policy: {
+            runnerId: string | null;
+            runnerTokenRef: string | null;
+            failureThreshold: number;
+            cooldownMinutes: number;
+            notifyRecovery: boolean;
+            maintenanceUntil: string | null;
+        };
+        failures: number;
+        incidentOpen: boolean;
+        lastNotifiedAt: string | null;
+    };
+    saveMonitorPolicy(id: string, policy: MonitorPolicy): void;
+    updateMonitorIncident(id: string, failures: number, incidentOpen: boolean, notifiedAt: string | null): void;
+    recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number): void;
+    listMonitorSamples(id: string): Array<{
+        id: number;
+        status: string;
+        totalMs: number;
+        failedRequests: number;
+        failedAssertions: number;
+        createdAt: string;
+    }>;
     claimMonitor(id: string, owner: string, now: string, scheduled: boolean): boolean;
     monitorExecution(id: string): {
         id: string;
@@ -315,8 +344,51 @@ export declare class SqliteStorage {
         createdAt: string;
         config?: Record<string, unknown>;
     } | null;
-    publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string): void;
-    listCatalogEntries(organisationId: string): Array<{
+    getDesignRules(workspaceId: string): DesignRules;
+    saveDesignRules(workspaceId: string, rules: DesignRules): void;
+    recordCatalogImport(collectionId: string, sourceId: string, organisationId: string, version: string, publishedAt: string): void;
+    listCatalogUpdates(organisationId: string): {
+        updateAvailable: boolean;
+        collectionId: string;
+        collectionName: string;
+        sourceId: string;
+        importedVersion: string;
+        currentVersion: string;
+        currentPublishedAt: string;
+        importedPublishedAt: string;
+    }[];
+    listManagedSecrets(workspaceId: string, userId: string): Array<{
+        id: string;
+        workspaceId: string;
+        ownerId: string;
+        name: string;
+        ciphertext: string;
+        originsJson: string;
+        version: number;
+        updatedAt: string;
+    }>;
+    saveManagedSecret(secret: {
+        id: string;
+        workspaceId: string;
+        ownerId: string;
+        name: string;
+        ciphertext: string;
+        origins: string[];
+    }): void;
+    deleteManagedSecret(id: string, workspaceId: string): boolean;
+    saveOrganisationAudit(entry: import('../auth/session.js').AuditLogRecord): void;
+    listOrganisationAudit(organisationId: string): import("../auth/session.js").AuditLogRecord[];
+    saveCollectionReview(review: CollectionReview): void;
+    getCollectionReview(id: string): CollectionReview | null;
+    listCollectionReviews(organisationId: string, collectionId: string): CollectionReview[];
+    publishCatalogEntry(collectionId: string, organisationId: string, publishedBy: string, metadata?: {
+        owner: string;
+        lifecycle: string;
+        version: string;
+        tags: string[];
+    }): void;
+    listCatalogEntries(organisationId: string): {
+        tags: string[];
         collectionId: string;
         organisationId: string;
         name: string;
@@ -324,7 +396,30 @@ export declare class SqliteStorage {
         requestCount: number;
         publishedBy: string;
         publishedAt: string;
-    }>;
+        owner: string;
+        lifecycle: "draft" | "active" | "deprecated";
+        version: string;
+    }[];
+    approveSpecBaseline(spec: {
+        id: string;
+        version: number;
+        content: string;
+    }, approvedBy: string): {
+        id: string;
+        specId: string;
+        version: number;
+        content: string;
+        approvedBy: string;
+        approvedAt: string;
+    };
+    getSpecBaseline(specId: string): {
+        id: string;
+        specId: string;
+        version: number;
+        content: string;
+        approvedBy: string;
+        approvedAt: string;
+    } | undefined;
     unpublishCatalogEntry(collectionId: string, organisationId: string): boolean;
     listApiSpecs(workspaceId: string): Array<{
         id: string;
@@ -366,6 +461,7 @@ export declare class SqliteStorage {
         updatedBy: string;
     };
     deleteApiSpec(id: string): boolean;
+    containLegacySamlAuthentication(): string[];
     getOrgSsoScim(organisationId: string): Record<string, unknown> | null;
     findOrgByScimToken(token: string): {
         organisationId: string;

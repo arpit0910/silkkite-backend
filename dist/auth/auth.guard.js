@@ -40,6 +40,7 @@ let AuthRbacGuard = class AuthRbacGuard {
         const req = context.switchToHttp().getRequest();
         const authHeader = req.headers.authorization;
         let user = null;
+        let patScopes = null;
         if (authHeader?.startsWith('Bearer ')) {
             const rawToken = authHeader.slice('Bearer '.length).trim();
             if (rawToken.startsWith('pp_pat_')) {
@@ -60,6 +61,7 @@ let AuthRbacGuard = class AuthRbacGuard {
                         message: 'Personal access token owner not found',
                     });
                 }
+                patScopes = pat.scopes;
                 this.store.sqlite.touchPersonalAccessToken(pat.id, nowIso);
                 user = {
                     userId: pat.userId,
@@ -80,7 +82,7 @@ let AuthRbacGuard = class AuthRbacGuard {
                         message: 'Bearer session token is invalid or expired',
                     });
                 }
-                if (user.sid && process.env.SINGLE_DEVICE_SESSION !== 'false') {
+                if (user.sid) {
                     const activeSession = this.store.sqlite.getActiveSession(user.userId);
                     if (!activeSession || activeSession.sessionId !== user.sid) {
                         throw new UnauthorizedException({
@@ -120,27 +122,20 @@ let AuthRbacGuard = class AuthRbacGuard {
                 throw new ForbiddenException({ code: 'PLATFORM_ADMIN_REQUIRED', message: 'This account does not have platform administrator access.' });
             }
         }
-        let memberRole = this.store.getMemberRole(user.organisationId, user.userId);
-        if (!memberRole) {
-            const dbUser = this.store.sqlite.findUserByEmail(user.email);
-            const hasOrgWorkspace = dbUser &&
-                dbUser.id === user.userId &&
-                this.store.sqlite.listWorkspaces().some((w) => w.organisationId === user.organisationId);
-            if (hasOrgWorkspace) {
-                this.store.ensureOrg({
-                    id: user.organisationId,
-                    name: `${user.displayName}'s Team`,
-                    slug: user.organisationId,
-                    createdAt: dbUser.createdAt,
-                }, { userId: user.userId, email: user.email, displayName: user.displayName, role: user.role });
-                memberRole = user.role;
-            }
-        }
+        const memberRole = this.store.getMemberRole(user.organisationId, user.userId);
         if (!memberRole) {
             throw new ForbiddenException({
                 code: 'ORG_MEMBERSHIP_REQUIRED',
                 message: 'User is not an active member of this organisation',
             });
+        }
+        if (patScopes) {
+            const route = String(req.route?.path ?? '').replace(/^\/api\/v1/, '');
+            const readRoutes = new Set(['/me', '/workspaces', '/collections', '/environments', '/runs/history', '/collections/:id/code', '/requests/:id/examples']);
+            const runRoutes = new Set(['/runs/execute', '/collections/:id/run', '/runs/:id/cancel']);
+            const allowed = req.method === 'GET' && patScopes.includes('collections:read') && readRoutes.has(route) || req.method === 'POST' && patScopes.includes('runs:execute') && runRoutes.has(route);
+            if (!allowed)
+                throw new ForbiddenException({ code: 'TOKEN_SCOPE_REQUIRED', message: 'This personal token does not permit this action. Use an interactive sign-in for account, team and secret administration.' });
         }
         req.authUser = { ...user, role: memberRole };
         const requiredRole = this.reflector.getAllAndOverride(REQUIRED_ROLE_KEY, [

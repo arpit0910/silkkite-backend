@@ -1,9 +1,10 @@
+import { validateExecutionTarget } from '../request-engine/egress.js';
 import { diagnoseRequest } from './ai-diagnostics.js';
 import { z } from 'zod';
-import { createVerify, X509Certificate } from 'node:crypto';
 import http from 'node:http';
 export class ProxyCaptureManager {
     sessions = new Map();
+    activeRequests = 0;
     listSessions(workspaceId) {
         return [...this.sessions.values()]
             .filter((s) => s.workspaceId === workspaceId)
@@ -30,11 +31,34 @@ export class ProxyCaptureManager {
             startedAt: new Date().toISOString(),
             exchanges: [],
         };
+        if ([...this.sessions.values()].filter(item => item.running).length >= 10)
+            throw new Error('Stop an existing capture before starting another.');
+        for (const [oldId, previous] of this.sessions)
+            if (this.sessions.size >= 20 && !previous.running)
+                this.sessions.delete(oldId);
         const server = http.createServer((req, res) => {
+            if (this.activeRequests >= 4) {
+                res.writeHead(429).end('Capture is busy. Retry when a current request finishes.');
+                return;
+            }
+            this.activeRequests++;
+            res.once('close', () => { this.activeRequests--; });
+            if (req.headers.origin) {
+                res.writeHead(403).end('Use a native HTTP client for backend traffic capture.');
+                return;
+            }
             const start = Date.now();
             const chunks = [];
-            req.on('data', (c) => chunks.push(c));
+            let requestBytes = 0;
+            req.on('data', (c) => { if (res.writableEnded)
+                return; requestBytes += c.byteLength; if (requestBytes > 64 * 1024) {
+                res.writeHead(413).end('Capture requests are limited to 64 KB.');
+                req.destroy();
+                return;
+            } chunks.push(c); });
             req.on('end', async () => {
+                if (res.writableEnded || req.destroyed)
+                    return;
                 const reqBody = Buffer.concat(chunks).toString('utf8');
                 const rawUrl = req.url ?? '/';
                 const explicitTarget = req.headers['x-silkkite-target'];
@@ -56,13 +80,33 @@ export class ProxyCaptureManager {
                     if ((parsedTarget.hostname === '127.0.0.1' || parsedTarget.hostname === 'localhost') && Number(parsedTarget.port) === session.port) {
                         throw new Error('Proxy loop prevented: target points to capture proxy itself');
                     }
+                    await validateExecutionTarget(parsedTarget);
                     const upstream = await fetch(targetUrl, {
+                        redirect: 'error',
+                        signal: AbortSignal.timeout(10000),
                         method: req.method ?? 'GET',
                         headers: forwardHeaders,
                         body: ['GET', 'HEAD'].includes((req.method ?? 'GET').toUpperCase()) || !reqBody ? undefined : reqBody,
                     });
                     statusCode = upstream.status;
-                    const respBuf = Buffer.from(await upstream.arrayBuffer());
+                    const reader = upstream.body?.getReader(), responseChunks = [];
+                    let responseBytes = 0;
+                    try {
+                        if (reader)
+                            while (true) {
+                                const chunk = await reader.read();
+                                if (chunk.done)
+                                    break;
+                                responseBytes += chunk.value.byteLength;
+                                if (responseBytes > 10 * 1024 * 1024)
+                                    throw new Error('Capture response exceeds 10 MB.');
+                                responseChunks.push(chunk.value);
+                            }
+                    }
+                    finally {
+                        await reader?.cancel().catch(() => { });
+                    }
+                    const respBuf = Buffer.concat(responseChunks);
                     const respHeaders = {};
                     upstream.headers.forEach((val, key) => {
                         if (key.toLowerCase() !== 'transfer-encoding' && key.toLowerCase() !== 'content-encoding') {
@@ -74,7 +118,8 @@ export class ProxyCaptureManager {
                 }
                 catch (err) {
                     res.writeHead(502, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Proxy upstream failed' }));
+                    void err;
+                    res.end(JSON.stringify({ error: 'Capture upstream failed. Check the target, TLS trust and backend network policy.' }));
                 }
                 session.exchanges.unshift({
                     id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -98,6 +143,10 @@ export class ProxyCaptureManager {
                 resolve();
             });
         });
+        server.requestTimeout = 15000;
+        server.headersTimeout = 10000;
+        const expiry = setTimeout(() => { void this.stopSession(id); }, 30 * 60 * 1000);
+        expiry.unref();
         session.server = server;
         this.sessions.set(id, session);
         return {
@@ -341,53 +390,10 @@ paths:
         warning,
     };
 }
-// --- P9-06: SAML 2.0 Certificate & XML-DSig Verification ---
-function normalizePemBody(pemOrB64) {
-    return pemOrB64
-        .replace(/-----BEGIN [^-]+-----/g, '')
-        .replace(/-----END [^-]+-----/g, '')
-        .replace(/\s+/g, '');
-}
+// SAML authentication is fail-closed until a complete, maintained verifier is integrated.
 export function verifySamlAssertionCertAndSig(decodedXml, idpCertPem) {
-    const configuredPem = idpCertPem?.trim();
-    if (!configuredPem) {
-        return { verified: true };
-    }
-    // 1. Check embedded X509Certificate matches configured IdP cert if present
-    const embeddedCertMatch = decodedXml.match(/<(?:\w+:)?X509Certificate[^>]*>([\s\S]*?)<\/(?:\w+:)?X509Certificate>/i);
-    if (embeddedCertMatch) {
-        const embeddedB64 = normalizePemBody(embeddedCertMatch[1]);
-        const configuredB64 = normalizePemBody(configuredPem);
-        if (embeddedB64 !== configuredB64) {
-            return { verified: false, reason: 'Embedded SAML X509Certificate does not match configured IdP certificate' };
-        }
-    }
-    // 2. Check SignatureValue against SignedInfo if present
-    const sigMatch = decodedXml.match(/<(?:\w+:)?SignatureValue[^>]*>([\s\S]*?)<\/(?:\w+:)?SignatureValue>/i);
-    const signedInfoMatch = decodedXml.match(/<(?:\w+:)?SignedInfo[\s\S]*?<\/(?:\w+:)?SignedInfo>/i);
-    if (sigMatch && signedInfoMatch) {
-        try {
-            const cert = new X509Certificate(configuredPem);
-            const sigB64 = normalizePemBody(sigMatch[1]);
-            const alg = /rsa-sha1/i.test(signedInfoMatch[0]) ? 'RSA-SHA1' : 'RSA-SHA256';
-            const verifier = createVerify(alg);
-            verifier.update(signedInfoMatch[0]);
-            verifier.end();
-            const ok = verifier.verify(cert.publicKey, Buffer.from(sigB64, 'base64'));
-            if (!ok) {
-                return { verified: false, reason: 'SAML XML SignatureValue failed cryptographic verification' };
-            }
-        }
-        catch (err) {
-            return {
-                verified: false,
-                reason: `SAML signature verification error: ${err instanceof Error ? err.message : String(err)}`,
-            };
-        }
-    }
-    else if (configuredPem && !embeddedCertMatch) {
-        return { verified: false, reason: 'IdP certificate is configured, but SAMLResponse contains no Signature or X509Certificate' };
-    }
-    return { verified: true };
+    void decodedXml;
+    void idpCertPem;
+    return { verified: false, reason: 'SAML sign-in requires full signed-assertion, audience, time and replay validation. Use email/password or OIDC.' };
 }
 //# sourceMappingURL=index.js.map

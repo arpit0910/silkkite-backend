@@ -10,12 +10,16 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { runNegativeChecks } from '../engines/security/negative-tests.js';
+import { redactText } from '../engines/variable-engine/index.js';
+import { createManagedSecretProvider } from '../services/managed-vault.js';
+import { MonitorPolicySchema } from '../services/monitor-policy.js';
 import { AiDiagnosticsSchema } from '../engines/p9-enterprise/ai-diagnostics.js';
 import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from '../engines/collection-runner/distributed.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { MonitorService } from '../services/monitor.service.js';
 import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
-import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
+import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { Public, RequireRole } from '../auth/auth.guard.js';
@@ -48,6 +52,7 @@ const SyncPushSchema = z.object({
     operations: z.array(SyncOperationSchema).max(200),
 });
 const RunCollectionSchema = z.object({
+    summaryOnly: z.boolean().default(false),
     requestIds: z.array(z.string().min(1)).min(1).optional(),
     setupRequestId: z.string().min(1).optional(),
     cleanupRequestId: z.string().min(1).optional(),
@@ -90,6 +95,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             controller.abort(); };
         response.once('close', onClose);
         const effectiveCollectionVars = payload.collectionVariables.length > 0 ? payload.collectionVariables : (col?.variables ?? []);
+        const vault = createManagedSecretProvider(this.store.sqlite, ws.id, wsByOrg ? req.authUser.userId : '');
         try {
             const result = await prepareAndExecuteHttpRequest({
                 runId,
@@ -103,14 +109,17 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 collectionAuth: col?.auth,
                 workspaceAuth: wsByOrg ? ws.defaultAuth : { type: 'none' },
                 executionMode: 'backend-runner',
+                secretProvider: wsByOrg ? vault.provider : undefined,
                 signal: controller.signal,
-                allowUrlHost: validateExecutionTarget,
+                allowUrlHost: async (url) => { vault.checkTarget(url); await validateExecutionTarget(url); },
                 clientCertificates: wsByOrg ? this.store.sqlite.listClientCertificates(ws.id) : [],
                 onScriptVariables: ({ collectionUpdates, collectionUnsets, environmentUpdates, environmentUnsets }) => {
                     const currentCol = wsByOrg ? this.store.getCollectionForOrg(col.id, req.authUser.organisationId) : null;
                     if (currentCol && (Object.keys(collectionUpdates).length > 0 || collectionUnsets.length > 0)) {
                         const nextVars = currentCol.variables.filter((v) => !collectionUnsets.includes(v.key));
                         for (const [k, v] of Object.entries(collectionUpdates)) {
+                            if ([...vault.sensitiveValues].some(secret => secret && v.includes(secret)))
+                                continue;
                             const idx = nextVars.findIndex((item) => item.key === k);
                             if (idx >= 0) {
                                 nextVars[idx] = { ...nextVars[idx], value: v, enabled: true };
@@ -127,6 +136,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                         if (env) {
                             const nextEnvVars = env.variables.filter((v) => !environmentUnsets.includes(v.key));
                             for (const [k, v] of Object.entries(environmentUpdates)) {
+                                if ([...vault.sensitiveValues].some(secret => secret && v.includes(secret)))
+                                    continue;
                                 const idx = nextEnvVars.findIndex((item) => item.key === k);
                                 if (idx >= 0) {
                                     nextEnvVars[idx] = { ...nextEnvVars[idx], value: v, enabled: true };
@@ -146,9 +157,9 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 headers: result.headers.map((h) => h.name.toLowerCase() === 'set-cookie' ? { ...h, value: '***REDACTED***' } : h),
                 cookies: result.cookies.map((c) => ({ ...c, value: '***REDACTED***' })),
                 bodyText: persistBodies ? result.bodyText : null,
-                bodyBase64: persistBodies ? result.bodyBase64 : null,
+                bodyBase64: persistBodies && vault.sensitiveValues.size === 0 ? result.bodyBase64 : null,
             };
-            this.store.sqlite.recordRunHistory(ws.id, redactedForHistory);
+            this.store.sqlite.recordRunHistory(ws.id, JSON.parse(JSON.stringify(redactedForHistory, (_key, value) => typeof value === 'string' ? redactText(value, vault.sensitiveValues) : value)));
             return result;
         }
         finally {
@@ -206,7 +217,8 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         };
         response.once('close', onClose);
         try {
-            return await runCollection({
+            const summary = await runCollection({
+                secretRuntime: () => createManagedSecretProvider(this.store.sqlite, ws.id, req.authUser.userId),
                 runId,
                 requests: testRequests,
                 setupRequest, cleanupRequest,
@@ -221,6 +233,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
                 signal: controller.signal,
                 allowUrlHost: validateExecutionTarget,
             });
+            return input.summaryOnly ? { ...summary, items: summary.items.map(item => ({ ...item, result: { ...item.result, bodyText: null, bodyBase64: null, headers: [], cookies: [], consoleOutput: [] } })) } : summary;
         }
         finally {
             response.off('close', onClose);
@@ -264,6 +277,30 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         }
         finally {
             response.off('close', onClose);
+        }
+    }
+    async testNegativeValidation(req, collectionId, rawBody, response) {
+        const body = z.object({ requestId: z.string(), specId: z.string(), environmentId: z.string().optional(), authorized: z.literal(true) }).parse(rawBody);
+        const collection = this.store.getCollectionForOrg(collectionId, req.authUser.organisationId), request = this.store.getRequestForOrg(body.requestId, req.authUser.organisationId), spec = this.store.sqlite.getApiSpec(body.specId);
+        if (!collection || !request || request.collectionId !== collection.id || !spec || spec.workspaceId !== collection.workspaceId)
+            throw new NotFoundException({ code: 'SECURITY_INPUT_NOT_FOUND', message: 'Choose a request and specification from this workspace.' });
+        if (request.protocol !== 'http' || request.method.toUpperCase() !== 'GET')
+            throw new BadRequestException({ code: 'GET_REQUIRED', message: 'Negative validation requires a saved HTTP GET request.' });
+        const workspace = this.store.getWorkspaceForOrg(collection.workspaceId, req.authUser.organisationId);
+        const environment = body.environmentId ? this.store.getEnvironmentForOrg(body.environmentId, workspace.id, req.authUser.organisationId) : null;
+        if (body.environmentId && !environment)
+            throw new NotFoundException({ code: 'ENVIRONMENT_NOT_FOUND', message: 'Environment not found' });
+        const controller = new AbortController(), close = () => { if (!response.writableEnded)
+            controller.abort(); };
+        response.once('close', close);
+        try {
+            return await runNegativeChecks({ request, content: spec.content, environment: environment?.variables ?? [], collectionVariables: collection.variables, collectionAuth: collection.auth, workspaceAuth: workspace.defaultAuth, signal: controller.signal, allowUrlHost: validateExecutionTarget, secretRuntime: () => createManagedSecretProvider(this.store.sqlite, workspace.id, req.authUser.userId) });
+        }
+        catch {
+            throw new BadRequestException({ code: 'NEGATIVE_TEST_UNAVAILABLE', message: 'Check the specification, matching GET operation and request configuration.' });
+        }
+        finally {
+            response.off('close', close);
         }
     }
     async loadTestCollection(req, collectionId, rawBody, response) {
@@ -1117,6 +1154,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             name: z.string().min(1).max(120),
             intervalMinutes: z.number().int().min(1).max(10_080).default(60),
             alertWebhookUrl: z.string().url().optional(),
+            policy: MonitorPolicySchema.optional(),
         })
             .parse(rawBody);
         const ws = this.store.getWorkspaceForOrg(input.workspaceId, req.authUser.organisationId);
@@ -1136,6 +1174,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         };
         this.store.sqlite.saveMonitor(monitor);
         this.store.sqlite.configureMonitor(monitor.id, input.alertWebhookUrl ?? null);
+        this.store.sqlite.saveMonitorPolicy(monitor.id, input.policy ?? MonitorPolicySchema.parse({}));
         return monitor;
     }
     async triggerMonitor(req, id, workspaceId) {
@@ -1146,6 +1185,22 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         if (!monitor)
             throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
         return this.monitors.execute(monitor.id, false);
+    }
+    monitorHistory(req, id, workspaceId) {
+        const workspace = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
+        if (!workspace || !this.store.sqlite.listMonitors(workspaceId).some(monitor => monitor.id === id))
+            throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+        return { items: this.store.sqlite.listMonitorSamples(id), ...this.store.sqlite.getMonitorPolicy(id) };
+    }
+    updateMonitorPolicy(req, id, workspaceId, rawBody) {
+        const workspace = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
+        if (!workspace || !this.store.sqlite.listMonitors(workspaceId).some(monitor => monitor.id === id))
+            throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+        const policy = MonitorPolicySchema.parse(rawBody);
+        if (policy.runnerId && !this.store.sqlite.listRunnerNodes(workspaceId).some(runner => runner.id === policy.runnerId))
+            throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Choose a runner in this workspace.' });
+        this.store.sqlite.saveMonitorPolicy(id, policy);
+        return { policy };
     }
     deleteMonitor(req, id, workspaceId) {
         const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
@@ -1633,6 +1688,17 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "testAccessControl", null);
 __decorate([
+    Post('collections/:id/security/negative-tests'),
+    RequireRole('TESTER'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __param(3, Res({ passthrough: true })),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object, Object]),
+    __metadata("design:returntype", Promise)
+], ExecutionAndSyncController.prototype, "testNegativeValidation", null);
+__decorate([
     Post('collections/:id/load-test'),
     RequireRole('TESTER'),
     __param(0, Req()),
@@ -1844,6 +1910,26 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, String]),
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "triggerMonitor", null);
+__decorate([
+    Get('monitors/:id/history'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Query('workspaceId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], ExecutionAndSyncController.prototype, "monitorHistory", null);
+__decorate([
+    Patch('monitors/:id/policy'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Query('workspaceId')),
+    __param(3, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String, Object]),
+    __metadata("design:returntype", void 0)
+], ExecutionAndSyncController.prototype, "updateMonitorPolicy", null);
 __decorate([
     Delete('monitors/:id'),
     RequireRole('EDITOR'),

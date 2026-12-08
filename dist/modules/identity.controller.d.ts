@@ -110,7 +110,7 @@ export declare class IdentityController {
         name: string;
         tokenPrefix: string;
         token: string;
-        scopes: string[];
+        scopes: ("collections:read" | "runs:execute")[];
         expiresAt: string | null;
         createdAt: string;
     };
@@ -254,6 +254,7 @@ export declare class IdentityController {
     removeMember(req: AuthedRequest, id: string, memberId: string): {
         deleted: boolean;
     };
+    private assertMemberChange;
     listAudit(req: AuthedRequest): {
         items: import("../auth/session.js").AuditLogRecord[];
     };
@@ -292,7 +293,7 @@ export declare class IdentityController {
             memberUserIds: string[];
             createdAt: string;
         }[];
-        samlEnabled: boolean;
+        samlEnabled: false;
         idpEntityId: string;
         idpSsoUrl: string;
         idpCertPem: string;
@@ -309,17 +310,7 @@ export declare class IdentityController {
         acsUrl: string;
         metadataUrl: string;
     };
-    handleSamlAcs(orgId: string, rawBody: unknown): Promise<{
-        token: string;
-        user: {
-            id: string;
-            email: string;
-            displayName: string;
-            organisationId: string;
-            role: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
-        };
-        relayState: string | undefined;
-    }>;
+    handleSamlAcs(): void;
     private resolveScimOrg;
     scimListUsers(authHeader?: string): {
         schemas: string[];
@@ -339,12 +330,20 @@ export declare class IdentityController {
             }[];
         }[];
     };
+    private assertScimMemberChange;
     scimCreateUser(authHeader: string | undefined, rawBody: unknown): {
+        id: string;
+        userName: string;
+        active: boolean;
+        schemas?: undefined;
+        displayName?: undefined;
+        roles?: undefined;
+    } | {
         schemas: string[];
         id: string;
         userName: string;
         displayName: string;
-        active: boolean;
+        active: true;
         roles: {
             value: "OWNER" | "ADMIN" | "EDITOR" | "TESTER" | "VIEWER";
         }[];

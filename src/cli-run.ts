@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { DesignRulesSchema } from './contracts/design-rules.js';
+import { reviewSpecChanges, affectedRequestsForSpec } from './engines/enterprise-connectors/spec-review.js';
 import { watchCollectionFiles } from './engines/collection-runner/watch.js';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
@@ -22,6 +24,28 @@ export async function runCli(argv: string[]): Promise<number> {
     .name('postpecker')
     .description('Postpecker non-interactive collection runner CLI')
     .version('0.1.0');
+
+  program.command('check-spec').argument('<draft>', 'Draft OpenAPI YAML or JSON file')
+    .requiredOption('--baseline <file>', 'Previously approved specification file')
+    .option('--out-json <file>', 'Write a machine-readable change review')
+    .option('--rules <file>', 'Workspace design rules JSON')
+    .option('--collection <file>', 'Exported collection to identify affected saved requests')
+    .option('--fail-on-warnings', 'Treat governance warnings as release failures', false)
+    .action((draft: string, options: { baseline: string; outJson?: string; failOnWarnings: boolean; rules?: string; collection?: string }) => {
+      try {
+        const review = reviewSpecChanges(readFileSync(resolve(options.baseline), 'utf8'), readFileSync(resolve(draft), 'utf8'), options.rules ? DesignRulesSchema.parse(JSON.parse(readFileSync(resolve(options.rules), 'utf8'))) : undefined);
+        const passed = review.gate.passed && (!options.failOnWarnings || !review.governance.length);
+        let requests: RequestDefinition[] = [];
+        if (options.collection) {
+          const input = JSON.parse(readFileSync(resolve(options.collection), 'utf8')) as Record<string, unknown>;
+          requests = Array.isArray(input.requests) ? input.requests.map(request => RequestDefinitionSchema.parse(request)) : importPostmanCollection(input, 'ws-cli').requests;
+        }
+        const report = { ...review, passed, affectedRequests: affectedRequestsForSpec(review.changes, requests) };
+        if (options.outJson) writeFileSync(resolve(options.outJson), JSON.stringify(report, null, 2));
+        process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+        exitCode = passed ? 0 : 1;
+      } catch (error) { process.stderr.write(`Specification check failed: ${error instanceof Error ? error.message : 'Invalid input'}\n`); exitCode = 2; }
+    });
 
   program
     .command('run')
