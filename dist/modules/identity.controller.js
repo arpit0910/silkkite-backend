@@ -10,8 +10,9 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { SidebarPreferencesPatchSchema } from '../contracts/sidebar-preferences.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Headers, Inject, NotFoundException, Param, Patch, Post, Put, Req, Res, UnauthorizedException, } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Headers, Header, Inject, NotFoundException, Param, Patch, Post, Put, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { RoleSchema } from '../contracts/index.js';
 import { z } from 'zod';
@@ -454,6 +455,21 @@ let IdentityController = class IdentityController {
             user: req.authUser,
             organisation: this.store.organisations.get(req.authUser.organisationId) ?? null,
         };
+    }
+    getSidebarPreferences(req) {
+        return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+    }
+    patchSidebarPreferences(req, rawBody) {
+        const patch = SidebarPreferencesPatchSchema.parse(rawBody);
+        const workspaceIds = Object.keys(patch.expandedByWorkspace ?? {});
+        const workspaces = workspaceIds.length ? this.store.sqlite.listWorkspaces() : [];
+        for (const workspaceId of workspaceIds) {
+            const workspace = workspaces.find(item => item.id === workspaceId);
+            if (!workspace || !this.store.getMemberRole(workspace.organisationId, req.authUser.userId)) {
+                throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+            }
+        }
+        return this.store.sqlite.patchSidebarPreferences(req.authUser.userId, patch);
     }
     listOrganisations(req) {
         const memberships = this.findUserMemberships(req.authUser.userId, req.authUser.email);
@@ -1170,6 +1186,23 @@ __decorate([
     __metadata("design:paramtypes", [Object]),
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "me", null);
+__decorate([
+    Get('me/sidebar-preferences'),
+    Header('Cache-Control', 'private, no-store'),
+    __param(0, Req()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "getSidebarPreferences", null);
+__decorate([
+    Patch('me/sidebar-preferences'),
+    Header('Cache-Control', 'private, no-store'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "patchSidebarPreferences", null);
 __decorate([
     Get('organisations'),
     __param(0, Req()),

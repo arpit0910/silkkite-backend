@@ -1,3 +1,4 @@
+import { SidebarPreferencesPatchSchema } from '../contracts/sidebar-preferences.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import {
   BadRequestException,
@@ -8,6 +9,7 @@ import {
   ForbiddenException,
   Get,
   Headers,
+  Header,
   Inject,
   NotFoundException,
   Param,
@@ -544,6 +546,27 @@ export class IdentityController {
       user: req.authUser,
       organisation: this.store.organisations.get(req.authUser.organisationId) ?? null,
     };
+  }
+
+  @Get('me/sidebar-preferences')
+  @Header('Cache-Control', 'private, no-store')
+  getSidebarPreferences(@Req() req: AuthedRequest) {
+    return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+  }
+
+  @Patch('me/sidebar-preferences')
+  @Header('Cache-Control', 'private, no-store')
+  patchSidebarPreferences(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const patch = SidebarPreferencesPatchSchema.parse(rawBody);
+    const workspaceIds = Object.keys(patch.expandedByWorkspace ?? {});
+    const workspaces = workspaceIds.length ? this.store.sqlite.listWorkspaces() : [];
+    for (const workspaceId of workspaceIds) {
+      const workspace = workspaces.find(item => item.id === workspaceId);
+      if (!workspace || !this.store.getMemberRole(workspace.organisationId, req.authUser.userId)) {
+        throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+      }
+    }
+    return this.store.sqlite.patchSidebarPreferences(req.authUser.userId, patch);
   }
 
   @Get('organisations')

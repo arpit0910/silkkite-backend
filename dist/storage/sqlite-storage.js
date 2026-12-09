@@ -1,3 +1,4 @@
+import { SidebarPreferencesSchema, mergeSidebarPreferences } from '../contracts/sidebar-preferences.js';
 import { DesignRulesSchema } from '../contracts/design-rules.js';
 import { MonitorPolicySchema } from '../services/monitor-policy.js';
 import { createHash, randomBytes } from 'node:crypto';
@@ -440,6 +441,12 @@ const MIGRATIONS = [
     CREATE TABLE monitor_samples (id INTEGER PRIMARY KEY, monitor_id TEXT NOT NULL, status TEXT NOT NULL, total_ms REAL NOT NULL, failed_requests INTEGER NOT NULL, failed_assertions INTEGER NOT NULL, created_at TEXT NOT NULL);
     CREATE INDEX idx_monitor_samples ON monitor_samples(monitor_id, id);
   ` },
+    { version: 18, name: '018_user_sidebar_preferences', sql: `
+    CREATE TABLE IF NOT EXISTS user_sidebar_preferences (
+      user_id TEXT PRIMARY KEY,
+      preferences_json TEXT NOT NULL
+    );
+  ` },
 ];
 export class ConflictError extends Error {
     code = 'VERSION_CONFLICT';
@@ -463,6 +470,24 @@ export class SqliteStorage {
         this.db.exec('PRAGMA foreign_keys = ON;');
         this.db.exec('PRAGMA journal_mode = WAL;');
         this.runMigrations();
+    }
+    getSidebarPreferences(userId) {
+        const row = this.db.prepare('SELECT preferences_json FROM user_sidebar_preferences WHERE user_id = ?').get(userId);
+        return SidebarPreferencesSchema.parse(row ? JSON.parse(row.preferences_json) : {});
+    }
+    patchSidebarPreferences(userId, patch) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+            const preferences = mergeSidebarPreferences(this.getSidebarPreferences(userId), patch);
+            this.db.prepare(`INSERT INTO user_sidebar_preferences (user_id, preferences_json) VALUES (?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json`).run(userId, JSON.stringify(preferences));
+            this.db.exec('COMMIT');
+            return preferences;
+        }
+        catch (error) {
+            this.db.exec('ROLLBACK');
+            throw error;
+        }
     }
     async backupTo(path) {
         await backup(this.db, path);

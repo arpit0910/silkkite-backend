@@ -1,3 +1,4 @@
+import { type SidebarPreferencesPatch } from '../contracts/sidebar-preferences.js';
 import { type DesignRules } from '../contracts/design-rules.js';
 import type { CollectionReview } from '../contracts/collection-review.js';
 import { type MonitorPolicy } from '../services/monitor-policy.js';
@@ -12,6 +13,14 @@ export declare class ConflictError extends Error {
 export declare class SqliteStorage {
     private readonly db;
     constructor(dbPath: string);
+    getSidebarPreferences(userId: string): {
+        position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
+    patchSidebarPreferences(userId: string, patch: SidebarPreferencesPatch): {
+        position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
     backupTo(path: string): Promise<void>;
     checkReadiness(): boolean;
     private runMigrations;

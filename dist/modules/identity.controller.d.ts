@@ -122,6 +122,14 @@ export declare class IdentityController {
         user: import("../auth/session.js").AuthSessionUser;
         organisation: import("../auth/session.js").OrganisationRecord | null;
     };
+    getSidebarPreferences(req: AuthedRequest): {
+        position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
+    patchSidebarPreferences(req: AuthedRequest, rawBody: unknown): {
+        position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
     listOrganisations(req: AuthedRequest): {
         items: import("../auth/session.js").OrganisationRecord[];
     };
