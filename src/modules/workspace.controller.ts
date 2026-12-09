@@ -14,6 +14,7 @@ import {
   Delete,
   Get,
   Header,
+  HttpCode,
   ForbiddenException,
   Inject,
   NotFoundException,
@@ -424,6 +425,14 @@ export class WorkspaceController {
     const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
     const merged = CollectionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
     return this.store.sqlite.saveCollection(merged, expectedVersion);
+  }
+
+  // Keep update validation and optimistic concurrency identical to PATCH.
+  @Post('collections/:id/update')
+  @HttpCode(200)
+  @RequireRole('EDITOR')
+  updateCollectionViaPost(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
+    return this.updateCollection(req, id, rawBody);
   }
 
   @Delete('collections/:id')

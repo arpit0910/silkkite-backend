@@ -130,6 +130,10 @@ export declare class IdentityController {
         position: "left" | "right";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
+    saveSidebarPreferences(req: AuthedRequest, rawBody: unknown): {
+        position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
     listOrganisations(req: AuthedRequest): {
         items: import("../auth/session.js").OrganisationRecord[];
     };

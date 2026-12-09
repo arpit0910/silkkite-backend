@@ -1456,6 +1456,93 @@ export declare class WorkspaceController {
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
+    updateCollectionViaPost(req: AuthedRequest, id: string, rawBody: unknown): {
+        id: string;
+        workspaceId: string;
+        name: string;
+        description: string;
+        auth: {
+            type: "inherit";
+        } | {
+            type: "none";
+        } | {
+            type: "basic";
+            username: string;
+            password: string;
+        } | {
+            type: "bearer";
+            token: string;
+            prefix: string;
+        } | {
+            type: "apikey";
+            key: string;
+            value: string;
+            in: "query" | "header";
+        } | {
+            type: "oauth2";
+            grantType: "authorization_code_pkce" | "client_credentials";
+            accessToken: string;
+            tokenUrl: string;
+            authorizationUrl: string;
+            clientId: string;
+            scope: string;
+            headerPrefix: string;
+            clientSecretRef?: string | undefined;
+        } | {
+            type: "awsv4";
+            accessKeyId: string;
+            secretAccessKey: string;
+            sessionToken: string;
+            region: string;
+            service: string;
+        } | {
+            type: "oauth1";
+            consumerKey: string;
+            consumerSecret: string;
+            token: string;
+            tokenSecret: string;
+        } | {
+            type: "digest";
+            username: string;
+            password: string;
+            challengeHeader: string;
+        } | {
+            type: "ntlm";
+            username: string;
+            password: string;
+            domain: string;
+            workstation: string;
+        } | {
+            type: "hawk";
+            authId: string;
+            authKey: string;
+            algorithm: "sha256" | "sha1";
+        };
+        scripts: {
+            preRequest: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+            postResponse: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+        };
+        variables: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            isSecret: boolean;
+            secretRef?: string | undefined;
+        }[];
+        sortOrder: number;
+        version: number;
+        createdAt?: string | undefined;
+        updatedAt?: string | undefined;
+    };
     deleteCollection(req: AuthedRequest, id: string): {
         deleted: boolean;
         id: string;

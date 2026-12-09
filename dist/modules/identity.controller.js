@@ -12,7 +12,7 @@ var __param = (this && this.__param) || function (paramIndex, decorator) {
 };
 import { SidebarPreferencesPatchSchema } from '../contracts/sidebar-preferences.js';
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Headers, Header, Inject, NotFoundException, Param, Patch, Post, Put, Req, Res, UnauthorizedException, } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Headers, HttpCode, Header, Inject, NotFoundException, Param, Patch, Post, Put, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
 import { RoleSchema } from '../contracts/index.js';
 import { z } from 'zod';
@@ -470,6 +470,10 @@ let IdentityController = class IdentityController {
             }
         }
         return this.store.sqlite.patchSidebarPreferences(req.authUser.userId, patch);
+    }
+    // Some shared hosts reject PATCH before the request reaches Nest.
+    saveSidebarPreferences(req, rawBody) {
+        return this.patchSidebarPreferences(req, rawBody);
     }
     listOrganisations(req) {
         const memberships = this.findUserMemberships(req.authUser.userId, req.authUser.email);
@@ -1203,6 +1207,16 @@ __decorate([
     __metadata("design:paramtypes", [Object, Object]),
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "patchSidebarPreferences", null);
+__decorate([
+    Post('me/sidebar-preferences'),
+    HttpCode(200),
+    Header('Cache-Control', 'private, no-store'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "saveSidebarPreferences", null);
 __decorate([
     Get('organisations'),
     __param(0, Req()),

@@ -17,7 +17,7 @@ import { resolveManagedSecret, secretContext } from '../services/managed-vault.j
 import { createHash } from 'node:crypto';
 import { reviewSpecChanges, affectedRequestsForSpec } from '../engines/enterprise-connectors/spec-review.js';
 import { getRequestChanges } from '../engines/import-export/change-impact.js';
-import { BadRequestException, Body, Controller, ConflictException, Delete, Get, Header, ForbiddenException, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ConflictException, Delete, Get, Header, HttpCode, ForbiddenException, Inject, NotFoundException, Param, Patch, Post, Put, Query, Req, UnauthorizedException, } from '@nestjs/common';
 import YAML from 'yaml';
 import { CollectionSchema, EnvironmentSchema, FolderSchema, RequestDefinitionSchema, SavedExampleSchema, WorkspaceSchema, } from '../contracts/index.js';
 import { z } from 'zod';
@@ -356,6 +356,10 @@ let WorkspaceController = class WorkspaceController {
         const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
         const merged = CollectionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
         return this.store.sqlite.saveCollection(merged, expectedVersion);
+    }
+    // Keep update validation and optimistic concurrency identical to PATCH.
+    updateCollectionViaPost(req, id, rawBody) {
+        return this.updateCollection(req, id, rawBody);
     }
     deleteCollection(req, id) {
         const existing = this.store.getCollectionForOrg(id, req.authUser.organisationId);
@@ -1834,6 +1838,17 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "updateCollection", null);
+__decorate([
+    Post('collections/:id/update'),
+    HttpCode(200),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateCollectionViaPost", null);
 __decorate([
     Delete('collections/:id'),
     RequireRole('EDITOR'),

@@ -9,7 +9,7 @@ import { AppModule } from './app.module.js';
 import { ControlPlaneStore } from './storage/control-plane-store.js';
 import { SqliteStorage } from './storage/sqlite-storage.js';
 import { signSessionToken } from './auth/session.js';
-import { WorkspaceSchema } from './contracts/index.js';
+import { WorkspaceSchema, CollectionSchema, type Collection } from './contracts/index.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'sidebar-preferences-'));
 let base: string, close: () => Promise<void>;
@@ -32,12 +32,14 @@ beforeAll(async () => {
   }
   store.sqlite.upsertWorkspace(WorkspaceSchema.parse({ id: 'ws', organisationId: 'org-sidebar', projectId: 'project', name: 'Workspace' }));
   store.sqlite.upsertWorkspace(WorkspaceSchema.parse({ id: 'foreign', organisationId: 'org-foreign', projectId: 'project', name: 'Foreign' }));
+  store.sqlite.saveCollection(CollectionSchema.parse({ id: 'col', workspaceId: 'ws', name: 'Collection' }));
+  store.sqlite.saveCollection(CollectionSchema.parse({ id: 'foreign-col', workspaceId: 'foreign', name: 'Foreign Collection' }));
 });
 afterAll(async () => { await close?.(); rmSync(dir, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 
 it('returns account defaults and saves personal settings even for viewers', async () => {
   expect(await (await call('bob')).json()).toEqual({ position: 'left', expandedByWorkspace: {} });
-  const response = await call('bob', 'PATCH', { position: 'right', expandedByWorkspace: { ws: { col: false, folder: true, 'examples:req': false } } });
+  const response = await call('bob', 'POST', { position: 'right', expandedByWorkspace: { ws: { col: false, folder: true, 'examples:req': false } } });
   expect(response.status).toBe(200);
   const secondDevice = await call('bob');
   expect(await secondDevice.json()).toEqual({ position: 'right', expandedByWorkspace: { ws: { col: false, folder: true, 'examples:req': false } } });
@@ -45,20 +47,43 @@ it('returns account defaults and saves personal settings even for viewers', asyn
 });
 it('merges edits from devices without replacing unrelated preferences', async () => {
   await Promise.all([
-    call('alice', 'PATCH', { expandedByWorkspace: { ws: { col: false } } }),
-    call('alice', 'PATCH', { position: 'right', expandedByWorkspace: { ws: { folder: true } } }),
+    call('alice', 'POST', { expandedByWorkspace: { ws: { col: false } } }),
+    call('alice', 'POST', { position: 'right', expandedByWorkspace: { ws: { folder: true } } }),
   ]);
   expect(await (await call('alice')).json()).toEqual({ position: 'right', expandedByWorkspace: { ws: { col: false, folder: true } } });
-  await call('alice', 'PATCH', { expandedByWorkspace: { ws: { folder: false } } });
+  await call('alice', 'POST', { expandedByWorkspace: { ws: { folder: false } } });
   expect(await (await call('alice')).json()).toEqual({ position: 'right', expandedByWorkspace: { ws: { col: false, folder: false } } });
 });
 it('requires authentication, rejects spoofed owners, invalid values and inaccessible workspaces', async () => {
   expect((await call('invalid')).status).toBe(401);
   for (const patch of [{ userId: 'alice', position: 'right' }, { position: 'bottom' }, { expandedByWorkspace: { ws: { col: 'false' } } }]) {
-    expect((await call('bob', 'PATCH', patch)).status).toBe(400);
+    expect((await call('bob', 'POST', patch)).status).toBe(400);
   }
-  expect((await call('bob', 'PATCH', { expandedByWorkspace: { foreign: { col: true } } })).status).toBe(404);
+  expect((await call('bob', 'POST', { expandedByWorkspace: { foreign: { col: true } } })).status).toBe(404);
 });
+it('retains PATCH compatibility for existing sidebar clients', async () => {
+  const response = await call('bob', 'PATCH', { position: 'left' });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ position: 'left' });
+});
+
+it('saves collection variables over POST with the same role, tenant and revision checks', async () => {
+  const update = (user: string, id: string, body: unknown) => fetch(`${base}/collections/${id}/update`, {
+    method: 'POST', headers: { Authorization: `Bearer ${tokens[user] ?? 'invalid'}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const variables = [{ id: 'base', key: 'baseUrl', value: 'https://updated.example.test', enabled: true, isSecret: false }];
+  const response = await update('alice', 'col', { expectedVersion: 1, variables });
+  expect(response.status).toBe(200);
+  const saved = CollectionSchema.parse(await response.json()); expect(saved.variables).toEqual(variables); expect(saved.version).toBe(2);
+  const tree = await fetch(`${base}/collections?workspaceId=ws`, { headers: { Authorization: `Bearer ${tokens.alice}` } });
+  expect((await tree.json() as { items: Collection[] }).items.find(item => item.id === 'col')?.variables).toEqual(variables);
+  expect((await update('alice', 'col', { expectedVersion: 1, variables: [] })).status).toBe(409);
+  expect((await update('bob', 'col', { variables: [] })).status).toBe(403);
+  expect((await update('alice', 'foreign-col', { variables: [] })).status).toBe(404);
+  expect((await update('alice', 'col', { workspaceId: 'foreign' })).status).toBe(400);
+  expect((await update('invalid', 'col', { variables: [] })).status).toBe(401);
+});
+
 it('adds the schema safely, persists across restarts and merges across database connections', () => {
   const path = join(dir, 'migration.sqlite');
   const old = new SqliteStorage(path);

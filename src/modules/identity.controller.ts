@@ -9,6 +9,7 @@ import {
   ForbiddenException,
   Get,
   Headers,
+  HttpCode,
   Header,
   Inject,
   NotFoundException,
@@ -567,6 +568,14 @@ export class IdentityController {
       }
     }
     return this.store.sqlite.patchSidebarPreferences(req.authUser.userId, patch);
+  }
+
+  // Some shared hosts reject PATCH before the request reaches Nest.
+  @Post('me/sidebar-preferences')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  saveSidebarPreferences(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    return this.patchSidebarPreferences(req, rawBody);
   }
 
   @Get('organisations')
