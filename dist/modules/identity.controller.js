@@ -457,9 +457,14 @@ let IdentityController = class IdentityController {
         };
     }
     getSidebarPreferences(req) {
-        return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+        const { position, expandedByWorkspace } = this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+        return { position, expandedByWorkspace };
     }
     patchSidebarPreferences(req, rawBody) {
+        const { position, expandedByWorkspace } = this.updatePreferences(req, rawBody);
+        return { position, expandedByWorkspace };
+    }
+    updatePreferences(req, rawBody) {
         const patch = SidebarPreferencesPatchSchema.parse(rawBody);
         const workspaceIds = Object.keys(patch.expandedByWorkspace ?? {});
         const workspaces = workspaceIds.length ? this.store.sqlite.listWorkspaces() : [];
@@ -474,6 +479,12 @@ let IdentityController = class IdentityController {
     // Some shared hosts reject PATCH before the request reaches Nest.
     saveSidebarPreferences(req, rawBody) {
         return this.patchSidebarPreferences(req, rawBody);
+    }
+    getPreferences(req) {
+        return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+    }
+    savePreferences(req, rawBody) {
+        return this.updatePreferences(req, rawBody);
     }
     listOrganisations(req) {
         const memberships = this.findUserMemberships(req.authUser.userId, req.authUser.email);
@@ -1217,6 +1228,24 @@ __decorate([
     __metadata("design:paramtypes", [Object, Object]),
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "saveSidebarPreferences", null);
+__decorate([
+    Get('me/preferences'),
+    Header('Cache-Control', 'private, no-store'),
+    __param(0, Req()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "getPreferences", null);
+__decorate([
+    Post('me/preferences'),
+    HttpCode(200),
+    Header('Cache-Control', 'private, no-store'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "savePreferences", null);
 __decorate([
     Get('organisations'),
     __param(0, Req()),

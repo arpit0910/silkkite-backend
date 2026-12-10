@@ -130,8 +130,23 @@ export declare class IdentityController {
         position: "left" | "right";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
+    private updatePreferences;
     saveSidebarPreferences(req: AuthedRequest, rawBody: unknown): {
         position: "left" | "right";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
+    getPreferences(req: AuthedRequest): {
+        position: "left" | "right";
+        theme: "light" | "dark" | "system";
+        density: "compact" | "comfortable";
+        responseLayout: "split" | "stacked";
+        expandedByWorkspace: Record<string, Record<string, boolean>>;
+    };
+    savePreferences(req: AuthedRequest, rawBody: unknown): {
+        position: "left" | "right";
+        theme: "light" | "dark" | "system";
+        density: "compact" | "comfortable";
+        responseLayout: "split" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     listOrganisations(req: AuthedRequest): {

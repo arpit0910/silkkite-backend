@@ -554,6 +554,13 @@ export class WorkspaceController {
     return saved;
   }
 
+  @Post('requests/:id/update')
+  @HttpCode(200)
+  @RequireRole('EDITOR')
+  updateRequestViaPost(@Req() req: AuthedRequest, @Param('id') id: string, @Body() rawBody: unknown) {
+    return this.updateRequest(req, id, rawBody);
+  }
+
   @Delete('requests/:id')
   @RequireRole('EDITOR')
   deleteRequest(@Req() req: AuthedRequest, @Param('id') id: string) {

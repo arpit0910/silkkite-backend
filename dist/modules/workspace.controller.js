@@ -472,6 +472,9 @@ let WorkspaceController = class WorkspaceController {
         });
         return saved;
     }
+    updateRequestViaPost(req, id, rawBody) {
+        return this.updateRequest(req, id, rawBody);
+    }
     deleteRequest(req, id) {
         const existing = this.store.getRequestForOrg(id, req.authUser.organisationId);
         if (!existing)
@@ -1905,6 +1908,17 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", void 0)
 ], WorkspaceController.prototype, "updateRequest", null);
+__decorate([
+    Post('requests/:id/update'),
+    HttpCode(200),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", void 0)
+], WorkspaceController.prototype, "updateRequestViaPost", null);
 __decorate([
     Delete('requests/:id'),
     RequireRole('EDITOR'),

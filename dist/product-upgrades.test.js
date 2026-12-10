@@ -91,7 +91,7 @@ describe('spec design review, diagnostics and catalog templates', () => {
             store.onModuleDestroy();
             stores.splice(stores.indexOf(store), 1);
             const old = new DatabaseSync(path);
-            old.exec('DROP TABLE catalog_publications; DROP TABLE design_rules; DROP TABLE catalog_imports; DROP TABLE managed_secrets; DROP TABLE organisation_audit; DROP TABLE spec_baselines; DROP TABLE collection_reviews; DROP TABLE monitor_policies; DROP TABLE monitor_samples; DELETE FROM schema_migrations WHERE version >= 16');
+            old.exec('DROP TABLE user_sidebar_preferences; DROP TABLE catalog_publications; DROP TABLE design_rules; DROP TABLE catalog_imports; DROP TABLE managed_secrets; DROP TABLE organisation_audit; DROP TABLE spec_baselines; DROP TABLE collection_reviews; DROP TABLE monitor_policies; DROP TABLE monitor_samples; DELETE FROM schema_migrations WHERE version >= 16');
             old.close();
             for (let index = 0; index < 2; index++) {
                 const next = new ControlPlaneStore(path);

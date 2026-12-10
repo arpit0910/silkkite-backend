@@ -2033,6 +2033,166 @@ export declare class WorkspaceController {
         createdAt?: string | undefined;
         updatedAt?: string | undefined;
     };
+    updateRequestViaPost(req: AuthedRequest, id: string, rawBody: unknown): {
+        id: string;
+        workspaceId: string;
+        collectionId: string;
+        folderId: string | null;
+        name: string;
+        protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
+        method: string;
+        urlTemplate: string;
+        queryParams: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            description?: string | undefined;
+        }[];
+        headers: {
+            id: string;
+            key: string;
+            value: string;
+            enabled: boolean;
+            description?: string | undefined;
+        }[];
+        auth: {
+            type: "inherit";
+        } | {
+            type: "none";
+        } | {
+            type: "basic";
+            username: string;
+            password: string;
+        } | {
+            type: "bearer";
+            token: string;
+            prefix: string;
+        } | {
+            type: "apikey";
+            key: string;
+            value: string;
+            in: "query" | "header";
+        } | {
+            type: "oauth2";
+            grantType: "authorization_code_pkce" | "client_credentials";
+            accessToken: string;
+            tokenUrl: string;
+            authorizationUrl: string;
+            clientId: string;
+            scope: string;
+            headerPrefix: string;
+            clientSecretRef?: string | undefined;
+        } | {
+            type: "awsv4";
+            accessKeyId: string;
+            secretAccessKey: string;
+            sessionToken: string;
+            region: string;
+            service: string;
+        } | {
+            type: "oauth1";
+            consumerKey: string;
+            consumerSecret: string;
+            token: string;
+            tokenSecret: string;
+        } | {
+            type: "digest";
+            username: string;
+            password: string;
+            challengeHeader: string;
+        } | {
+            type: "ntlm";
+            username: string;
+            password: string;
+            domain: string;
+            workstation: string;
+        } | {
+            type: "hawk";
+            authId: string;
+            authKey: string;
+            algorithm: "sha256" | "sha1";
+        };
+        body: {
+            mode: "none";
+        } | {
+            mode: "raw";
+            language: "text" | "json" | "xml" | "html" | "javascript";
+            raw: string;
+        } | {
+            mode: "urlencoded";
+            entries: {
+                id: string;
+                key: string;
+                value: string;
+                enabled: boolean;
+                description?: string | undefined;
+            }[];
+        } | {
+            mode: "multipart";
+            entries: ({
+                id: string;
+                fieldType: "text";
+                key: string;
+                value: string;
+                enabled: boolean;
+                contentType?: string | undefined;
+                description?: string | undefined;
+            } | {
+                id: string;
+                fieldType: "file";
+                key: string;
+                fileName: string;
+                enabled: boolean;
+                filePath?: string | undefined;
+                contentBase64?: string | undefined;
+                mimeType?: string | undefined;
+                description?: string | undefined;
+            })[];
+        } | {
+            mode: "binary";
+            fileName: string;
+            mimeType: string;
+            filePath?: string | undefined;
+            contentBase64?: string | undefined;
+        } | {
+            mode: "graphql";
+            query: string;
+            variables: string;
+        };
+        scripts: {
+            preRequest: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+            postResponse: {
+                code: string;
+                approved: boolean;
+                importedFrom?: string | undefined;
+            };
+        };
+        settings: {
+            timeoutMs: number;
+            followRedirects: boolean;
+            maxRedirects: number;
+            verifyTls: boolean;
+            decompress: boolean;
+            maxResponseBytes: number;
+            preserveHeaderOrder: boolean;
+            engine: "auto" | "undici" | "node-http";
+            sendCookies: boolean;
+            storeCookies: boolean;
+            forwardAuthOnCrossOriginRedirect: boolean;
+            retryCount?: number | undefined;
+            retryDelayMs?: number | undefined;
+        };
+        documentation: string;
+        sortOrder: number;
+        version: number;
+        createdAt?: string | undefined;
+        updatedAt?: string | undefined;
+    };
     deleteRequest(req: AuthedRequest, id: string): {
         deleted: boolean;
         id: string;

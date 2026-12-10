@@ -447,6 +447,16 @@ const MIGRATIONS = [
       preferences_json TEXT NOT NULL
     );
   ` },
+    { version: 19, name: '019_user_appearance_preferences', sql: `
+    ALTER TABLE user_sidebar_preferences ADD COLUMN appearance_json TEXT NOT NULL DEFAULT '{}';
+    UPDATE user_sidebar_preferences SET
+      appearance_json = json_object(
+        'theme', COALESCE(json_extract(preferences_json, '$.theme'), 'system'),
+        'density', COALESCE(json_extract(preferences_json, '$.density'), 'compact'),
+        'responseLayout', COALESCE(json_extract(preferences_json, '$.responseLayout'), 'split')
+      ),
+      preferences_json = json_remove(preferences_json, '$.theme', '$.density', '$.responseLayout');
+  ` },
 ];
 export class ConflictError extends Error {
     code = 'VERSION_CONFLICT';
@@ -472,15 +482,16 @@ export class SqliteStorage {
         this.runMigrations();
     }
     getSidebarPreferences(userId) {
-        const row = this.db.prepare('SELECT preferences_json FROM user_sidebar_preferences WHERE user_id = ?').get(userId);
-        return SidebarPreferencesSchema.parse(row ? JSON.parse(row.preferences_json) : {});
+        const row = this.db.prepare('SELECT preferences_json, appearance_json FROM user_sidebar_preferences WHERE user_id = ?').get(userId);
+        return SidebarPreferencesSchema.parse(row ? { ...JSON.parse(row.preferences_json), ...JSON.parse(row.appearance_json) } : {});
     }
     patchSidebarPreferences(userId, patch) {
         this.db.exec('BEGIN IMMEDIATE');
         try {
             const preferences = mergeSidebarPreferences(this.getSidebarPreferences(userId), patch);
-            this.db.prepare(`INSERT INTO user_sidebar_preferences (user_id, preferences_json) VALUES (?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json`).run(userId, JSON.stringify(preferences));
+            const { position, expandedByWorkspace, ...appearance } = preferences;
+            this.db.prepare(`INSERT INTO user_sidebar_preferences (user_id, preferences_json, appearance_json) VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET preferences_json = excluded.preferences_json, appearance_json = excluded.appearance_json`).run(userId, JSON.stringify({ position, expandedByWorkspace }), JSON.stringify(appearance));
             this.db.exec('COMMIT');
             return preferences;
         }

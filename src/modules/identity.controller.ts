@@ -552,12 +552,18 @@ export class IdentityController {
   @Get('me/sidebar-preferences')
   @Header('Cache-Control', 'private, no-store')
   getSidebarPreferences(@Req() req: AuthedRequest) {
-    return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+    const { position, expandedByWorkspace } = this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+    return { position, expandedByWorkspace };
   }
 
   @Patch('me/sidebar-preferences')
   @Header('Cache-Control', 'private, no-store')
   patchSidebarPreferences(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const { position, expandedByWorkspace } = this.updatePreferences(req, rawBody);
+    return { position, expandedByWorkspace };
+  }
+
+  private updatePreferences(req: AuthedRequest, rawBody: unknown) {
     const patch = SidebarPreferencesPatchSchema.parse(rawBody);
     const workspaceIds = Object.keys(patch.expandedByWorkspace ?? {});
     const workspaces = workspaceIds.length ? this.store.sqlite.listWorkspaces() : [];
@@ -576,6 +582,19 @@ export class IdentityController {
   @Header('Cache-Control', 'private, no-store')
   saveSidebarPreferences(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
     return this.patchSidebarPreferences(req, rawBody);
+  }
+
+  @Get('me/preferences')
+  @Header('Cache-Control', 'private, no-store')
+  getPreferences(@Req() req: AuthedRequest) {
+    return this.store.sqlite.getSidebarPreferences(req.authUser.userId);
+  }
+
+  @Post('me/preferences')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  savePreferences(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    return this.updatePreferences(req, rawBody);
   }
 
   @Get('organisations')

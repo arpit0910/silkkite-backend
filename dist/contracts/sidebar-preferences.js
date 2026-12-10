@@ -4,10 +4,16 @@ const expansionMap = z.record(itemId, z.boolean()).refine(value => Object.keys(v
 const workspaces = z.record(itemId, expansionMap).refine(value => Object.keys(value).length <= 200, 'Too many workspaces');
 export const SidebarPreferencesSchema = z.object({
     position: z.enum(['left', 'right']).default('left'),
+    theme: z.enum(['light', 'dark', 'system']).default('system'),
+    density: z.enum(['compact', 'comfortable']).default('compact'),
+    responseLayout: z.enum(['split', 'stacked']).default('split'),
     expandedByWorkspace: workspaces.default({}),
 }).strict();
 export const SidebarPreferencesPatchSchema = z.object({
     position: z.enum(['left', 'right']).optional(),
+    theme: z.enum(['light', 'dark', 'system']).optional(),
+    density: z.enum(['compact', 'comfortable']).optional(),
+    responseLayout: z.enum(['split', 'stacked']).optional(),
     expandedByWorkspace: workspaces.optional(),
 }).strict();
 export function mergeSidebarPreferences(current, patch) {
@@ -15,6 +21,6 @@ export function mergeSidebarPreferences(current, patch) {
     for (const [workspaceId, items] of Object.entries(patch.expandedByWorkspace ?? {})) {
         expandedByWorkspace[workspaceId] = { ...expandedByWorkspace[workspaceId], ...items };
     }
-    return SidebarPreferencesSchema.parse({ position: patch.position ?? current.position, expandedByWorkspace });
+    return SidebarPreferencesSchema.parse({ ...current, ...patch, expandedByWorkspace });
 }
 //# sourceMappingURL=sidebar-preferences.js.map

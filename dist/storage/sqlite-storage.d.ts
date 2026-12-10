@@ -15,10 +15,16 @@ export declare class SqliteStorage {
     constructor(dbPath: string);
     getSidebarPreferences(userId: string): {
         position: "left" | "right";
+        theme: "light" | "dark" | "system";
+        density: "compact" | "comfortable";
+        responseLayout: "split" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     patchSidebarPreferences(userId: string, patch: SidebarPreferencesPatch): {
         position: "left" | "right";
+        theme: "light" | "dark" | "system";
+        density: "compact" | "comfortable";
+        responseLayout: "split" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     backupTo(path: string): Promise<void>;
