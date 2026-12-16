@@ -670,7 +670,8 @@ export class IdentityController {
       throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot invite to another team' });
     }
     const input = CreateInviteSchema.parse(rawBody);
-    this.assertMemberChange(req, id, undefined, input.role);
+    const existing = this.store.listMembers(id).find(member => member.email.toLowerCase() === input.email.toLowerCase());
+    this.assertMemberChange(req, id, existing, input.role);
     const inv = {
       id: newId('inv'),
       organisationId: id,
@@ -680,17 +681,32 @@ export class IdentityController {
       invitedBy: req.authUser.email,
       createdAt: new Date().toISOString(),
     };
-    this.store.sqlite.createInvitation(inv);
+    this.store.sqlite.transaction(() => {
+      this.store.sqlite.deleteInvitationsForEmail(id, inv.email);
+      this.store.sqlite.createInvitation(inv);
+      if (existing) {
+        this.store.sqlite.upsertOrgMember({ ...existing, role: input.role });
+        this.store.sqlite.markInvitationAccepted(inv.id);
+      }
+    });
+    if (existing) existing.role = input.role;
     this.store.recordAudit({
       organisationId: id,
       actorId: req.authUser.userId,
-      action: 'invitation.created',
+      action: existing ? 'member.role.updated' : 'invitation.created',
       resourceType: 'invitation',
       resourceId: inv.id,
       metadata: { email: inv.email, role: inv.role },
     });
+    if (existing) return { ...inv, status: 'accepted', emailSent: false, memberUpdated: true };
     const emailSent = await this.deliverEmail(inv.email, 'invite', inv.token, { teamName: this.store.organisations.get(id)?.name, invitedBy: inv.invitedBy, role: inv.role });
-    return { ...inv, status: 'pending', emailSent };
+    return { ...inv, status: 'pending', emailSent, memberUpdated: false };
+  }
+
+  @Post('organisations/:id/invitations/:inviteId/revoke')
+  @RequireRole('ADMIN')
+  revokeInvitationPost(@Req() req: AuthedRequest, @Param('id') id: string, @Param('inviteId') inviteId: string) {
+    return this.revokeInvitation(req, id, inviteId);
   }
 
   @Delete('organisations/:id/invitations/:inviteId')
@@ -887,6 +903,12 @@ export class IdentityController {
     return member;
   }
 
+  @Post('organisations/:id/members/:memberId/update')
+  @RequireRole('ADMIN')
+  updateMemberRolePost(@Req() req: AuthedRequest, @Param('id') id: string, @Param('memberId') memberId: string, @Body() rawBody: unknown) {
+    return this.updateMemberRole(req, id, memberId, rawBody);
+  }
+
   @Patch('organisations/:id/members/:memberId')
   @RequireRole('ADMIN')
   updateMemberRole(
@@ -901,9 +923,18 @@ export class IdentityController {
     const found = list.find((m) => m.id === memberId);
     if (!found) return { updated: false };
     this.assertMemberChange(req, id, found, role);
-    this.store.sqlite.upsertOrgMember({ ...found, role });
+    this.store.sqlite.transaction(() => {
+      this.store.sqlite.upsertOrgMember({ ...found, role });
+      this.store.sqlite.deleteInvitationsForEmail(id, found.email, true);
+    });
     found.role = role;
     return found;
+  }
+
+  @Post('organisations/:id/members/:memberId/remove')
+  @RequireRole('ADMIN')
+  removeMemberPost(@Req() req: AuthedRequest, @Param('id') id: string, @Param('memberId') memberId: string) {
+    return this.removeMember(req, id, memberId);
   }
 
   @Delete('organisations/:id/members/:memberId')
@@ -914,7 +945,10 @@ export class IdentityController {
     const found = list.find(member => member.id === memberId);
     if (!found) return { deleted: false };
     this.assertMemberChange(req, id, found, null);
-    this.store.sqlite.deleteOrgMember(id, memberId);
+    this.store.sqlite.transaction(() => {
+      this.store.sqlite.deleteOrgMember(id, memberId);
+      this.store.sqlite.deleteInvitationsForEmail(id, found.email);
+    });
     this.store.members.set(id, list.filter((m) => m.id !== memberId));
     return { deleted: true };
   }
