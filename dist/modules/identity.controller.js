@@ -551,7 +551,8 @@ let IdentityController = class IdentityController {
             throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cannot invite to another team' });
         }
         const input = CreateInviteSchema.parse(rawBody);
-        this.assertMemberChange(req, id, undefined, input.role);
+        const existing = this.store.listMembers(id).find(member => member.email.toLowerCase() === input.email.toLowerCase());
+        this.assertMemberChange(req, id, existing, input.role);
         const inv = {
             id: newId('inv'),
             organisationId: id,
@@ -561,17 +562,31 @@ let IdentityController = class IdentityController {
             invitedBy: req.authUser.email,
             createdAt: new Date().toISOString(),
         };
-        this.store.sqlite.createInvitation(inv);
+        this.store.sqlite.transaction(() => {
+            this.store.sqlite.deleteInvitationsForEmail(id, inv.email);
+            this.store.sqlite.createInvitation(inv);
+            if (existing) {
+                this.store.sqlite.upsertOrgMember({ ...existing, role: input.role });
+                this.store.sqlite.markInvitationAccepted(inv.id);
+            }
+        });
+        if (existing)
+            existing.role = input.role;
         this.store.recordAudit({
             organisationId: id,
             actorId: req.authUser.userId,
-            action: 'invitation.created',
+            action: existing ? 'member.role.updated' : 'invitation.created',
             resourceType: 'invitation',
             resourceId: inv.id,
             metadata: { email: inv.email, role: inv.role },
         });
+        if (existing)
+            return { ...inv, status: 'accepted', emailSent: false, memberUpdated: true };
         const emailSent = await this.deliverEmail(inv.email, 'invite', inv.token, { teamName: this.store.organisations.get(id)?.name, invitedBy: inv.invitedBy, role: inv.role });
-        return { ...inv, status: 'pending', emailSent };
+        return { ...inv, status: 'pending', emailSent, memberUpdated: false };
+    }
+    revokeInvitationPost(req, id, inviteId) {
+        return this.revokeInvitation(req, id, inviteId);
     }
     revokeInvitation(req, id, inviteId) {
         if (id !== req.authUser.organisationId) {
@@ -759,6 +774,9 @@ let IdentityController = class IdentityController {
         });
         return member;
     }
+    updateMemberRolePost(req, id, memberId, rawBody) {
+        return this.updateMemberRole(req, id, memberId, rawBody);
+    }
     updateMemberRole(req, id, memberId, rawBody) {
         if (id !== req.authUser.organisationId)
             throw new ForbiddenException({ code: 'CROSS_TENANT_DENIED', message: 'Cross-tenant membership modification denied' });
@@ -768,9 +786,15 @@ let IdentityController = class IdentityController {
         if (!found)
             return { updated: false };
         this.assertMemberChange(req, id, found, role);
-        this.store.sqlite.upsertOrgMember({ ...found, role });
+        this.store.sqlite.transaction(() => {
+            this.store.sqlite.upsertOrgMember({ ...found, role });
+            this.store.sqlite.deleteInvitationsForEmail(id, found.email, true);
+        });
         found.role = role;
         return found;
+    }
+    removeMemberPost(req, id, memberId) {
+        return this.removeMember(req, id, memberId);
     }
     removeMember(req, id, memberId) {
         if (id !== req.authUser.organisationId)
@@ -780,7 +804,10 @@ let IdentityController = class IdentityController {
         if (!found)
             return { deleted: false };
         this.assertMemberChange(req, id, found, null);
-        this.store.sqlite.deleteOrgMember(id, memberId);
+        this.store.sqlite.transaction(() => {
+            this.store.sqlite.deleteOrgMember(id, memberId);
+            this.store.sqlite.deleteInvitationsForEmail(id, found.email);
+        });
         this.store.members.set(id, list.filter((m) => m.id !== memberId));
         return { deleted: true };
     }
@@ -1281,6 +1308,16 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], IdentityController.prototype, "createInvitation", null);
 __decorate([
+    Post('organisations/:id/invitations/:inviteId/revoke'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Param('inviteId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "revokeInvitationPost", null);
+__decorate([
     Delete('organisations/:id/invitations/:inviteId'),
     RequireRole('ADMIN'),
     __param(0, Req()),
@@ -1345,6 +1382,17 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "addMember", null);
 __decorate([
+    Post('organisations/:id/members/:memberId/update'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Param('memberId')),
+    __param(3, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String, Object]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "updateMemberRolePost", null);
+__decorate([
     Patch('organisations/:id/members/:memberId'),
     RequireRole('ADMIN'),
     __param(0, Req()),
@@ -1355,6 +1403,16 @@ __decorate([
     __metadata("design:paramtypes", [Object, String, String, Object]),
     __metadata("design:returntype", void 0)
 ], IdentityController.prototype, "updateMemberRole", null);
+__decorate([
+    Post('organisations/:id/members/:memberId/remove'),
+    RequireRole('ADMIN'),
+    __param(0, Req()),
+    __param(1, Param('id')),
+    __param(2, Param('memberId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, String]),
+    __metadata("design:returntype", void 0)
+], IdentityController.prototype, "removeMemberPost", null);
 __decorate([
     Delete('organisations/:id/members/:memberId'),
     RequireRole('ADMIN'),

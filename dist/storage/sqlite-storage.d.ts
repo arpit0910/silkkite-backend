@@ -247,6 +247,7 @@ export declare class SqliteStorage {
         createdAt: string;
     } | null;
     markInvitationAccepted(id: string): void;
+    deleteInvitationsForEmail(organisationId: string, email: string, pendingOnly?: boolean): void;
     deleteInvitation(organisationId: string, id: string): boolean;
     configureMonitor(id: string, alertUrl: string | null): void;
     dueMonitorIds(now: string): string[];

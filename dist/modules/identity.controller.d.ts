@@ -241,6 +241,7 @@ export declare class IdentityController {
     createInvitation(req: AuthedRequest, id: string, rawBody: unknown): Promise<{
         status: string;
         emailSent: boolean;
+        memberUpdated: boolean;
         id: string;
         organisationId: string;
         email: string;
@@ -249,6 +250,9 @@ export declare class IdentityController {
         invitedBy: string;
         createdAt: string;
     }>;
+    revokeInvitationPost(req: AuthedRequest, id: string, inviteId: string): {
+        deleted: boolean;
+    };
     revokeInvitation(req: AuthedRequest, id: string, inviteId: string): {
         deleted: boolean;
     };
@@ -276,8 +280,14 @@ export declare class IdentityController {
         items: import("../auth/session.js").OrganisationMemberRecord[];
     };
     addMember(req: AuthedRequest, id: string, rawBody: unknown): import("../auth/session.js").OrganisationMemberRecord;
+    updateMemberRolePost(req: AuthedRequest, id: string, memberId: string, rawBody: unknown): import("../auth/session.js").OrganisationMemberRecord | {
+        updated: boolean;
+    };
     updateMemberRole(req: AuthedRequest, id: string, memberId: string, rawBody: unknown): import("../auth/session.js").OrganisationMemberRecord | {
         updated: boolean;
+    };
+    removeMemberPost(req: AuthedRequest, id: string, memberId: string): {
+        deleted: boolean;
     };
     removeMember(req: AuthedRequest, id: string, memberId: string): {
         deleted: boolean;

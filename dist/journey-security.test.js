@@ -240,6 +240,50 @@ it('uses current ownership when another API process has stale member records', a
         await call(tokens.owner, `/organisations/org-safe/members/${member.id}`, 'PATCH', { role: 'VIEWER' });
     }
 });
+it('supports hosting-compatible team actions, merges invitations and invalidates removed access', async () => {
+    const org = '/organisations/org-safe';
+    const email = 'merge@example.test';
+    const invite = async (role) => {
+        const response = await call(tokens.owner, `${org}/invitations`, 'POST', { email, role });
+        expect(response.status).toBe(201);
+        return response.json();
+    };
+    const first = await invite('VIEWER');
+    const second = await invite('EDITOR');
+    expect(store.sqlite.findInvitationByToken(first.token)).toBeNull();
+    expect(store.sqlite.listInvitations('org-safe').filter(item => item.email === email)).toHaveLength(1);
+    expect((await call(tokens.demoted, `${org}/invitations/${second.id}/revoke`, 'POST')).status).toBe(403);
+    expect((await call(tokens.owner, '/organisations/another-org/invitations/x/revoke', 'POST')).status).toBe(403);
+    expect((await call(tokens.owner, `${org}/invitations/${second.id}/revoke`, 'POST')).status).toBe(201);
+    expect(store.sqlite.findInvitationByToken(second.token)).toBeNull();
+    const actor = { userId: 'merge', email, displayName: 'Merge', organisationId: 'org-safe', role: 'VIEWER' };
+    store.ensureOrg({ id: 'org-safe', name: 'Safe', slug: 'safe', createdAt: new Date().toISOString() }, actor);
+    const member = store.listMembers('org-safe').find(item => item.userId === actor.userId);
+    const merged = await invite('EDITOR');
+    expect(merged).toMatchObject({ memberUpdated: true, status: 'accepted' });
+    expect(store.getMemberRole('org-safe', actor.userId)).toBe('EDITOR');
+    expect(store.listMembers('org-safe').filter(item => item.email === email)).toHaveLength(1);
+    expect(store.sqlite.listInvitations('org-safe').filter(item => item.email === email)).toHaveLength(1);
+    const owner = store.listMembers('org-safe').find(item => item.role === 'OWNER');
+    expect((await call(tokens.admin, `${org}/members/${owner.id}/update`, 'POST', { role: 'VIEWER' })).status).toBe(403);
+    expect((await call(tokens.admin, `${org}/invitations`, 'POST', { email: owner.email, role: 'VIEWER' })).status).toBe(403);
+    expect((await call(tokens.owner, `${org}/invitations`, 'POST', { email: owner.email, role: 'VIEWER' })).status).toBe(409);
+    expect((await call(tokens.owner, `${org}/members/${owner.id}/remove`, 'POST')).status).toBe(409);
+    expect((await call(tokens.owner, `${org}/members/${member.id}/update`, 'POST', { role: 'TESTER' })).status).toBe(201);
+    expect(store.getMemberRole('org-safe', actor.userId)).toBe('TESTER');
+    store.sqlite.createInvitation({ id: 'stale-merge', organisationId: 'org-safe', email, role: 'EDITOR', token: 'stale-merge-token', invitedBy: 'owner@example.test', createdAt: new Date().toISOString() });
+    expect((await call(tokens.owner, `${org}/members/${member.id}/remove`, 'POST')).status).toBe(201);
+    expect(store.sqlite.findInvitationByToken('stale-merge-token')).toBeNull();
+    expect((await call(signSessionToken(actor), '/workspaces')).status).toBe(403);
+    expect(store.sqlite.findInvitationByToken(merged.token)).toBeNull();
+    const restarted = new ControlPlaneStore(join(dir, 'db'));
+    try {
+        expect(restarted.getMemberRole('org-safe', actor.userId)).toBeNull();
+    }
+    finally {
+        restarted.onModuleDestroy();
+    }
+});
 it('keeps team-change tokens revocable and rejects legacy sessionless tokens in production', async () => {
     const created = await call(tokens.owner, '/organisations', 'POST', { name: 'Revocable team' });
     expect(created.status).toBe(201);

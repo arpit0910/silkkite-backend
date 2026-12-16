@@ -1323,6 +1323,9 @@ export class SqliteStorage {
     markInvitationAccepted(id) {
         this.db.prepare(`UPDATE invitations SET status = 'accepted' WHERE id = ?`).run(id);
     }
+    deleteInvitationsForEmail(organisationId, email, pendingOnly = false) {
+        this.db.prepare("DELETE FROM invitations WHERE organisation_id = ? AND lower(email) = ? AND (? = 0 OR status = 'pending')").run(organisationId, email.toLowerCase(), pendingOnly ? 1 : 0);
+    }
     deleteInvitation(organisationId, id) {
         const res = this.db
             .prepare('DELETE FROM invitations WHERE id = ? AND organisation_id = ?')
