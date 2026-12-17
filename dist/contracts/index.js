@@ -151,7 +151,7 @@ export const RequestSettingsSchema = z.object({
 export const RequestDefinitionSchema = z.object({
     id: z.string().min(1),
     workspaceId: z.string().min(1),
-    collectionId: z.string().min(1),
+    collectionId: z.string().min(1).nullable().default(null),
     folderId: z.string().nullable().default(null),
     name: z.string().min(1).max(200),
     protocol: ProtocolSchema.default('http'),

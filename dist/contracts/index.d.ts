@@ -211,7 +211,7 @@ export declare const RequestSettingsSchema: z.ZodObject<{
 export declare const RequestDefinitionSchema: z.ZodObject<{
     id: z.ZodString;
     workspaceId: z.ZodString;
-    collectionId: z.ZodString;
+    collectionId: z.ZodDefault<z.ZodNullable<z.ZodString>>;
     folderId: z.ZodDefault<z.ZodNullable<z.ZodString>>;
     name: z.ZodString;
     protocol: z.ZodDefault<z.ZodEnum<{
@@ -1028,7 +1028,7 @@ export declare const ExecuteRequestPayloadSchema: z.ZodObject<{
     request: z.ZodObject<{
         id: z.ZodString;
         workspaceId: z.ZodString;
-        collectionId: z.ZodString;
+        collectionId: z.ZodDefault<z.ZodNullable<z.ZodString>>;
         folderId: z.ZodDefault<z.ZodNullable<z.ZodString>>;
         name: z.ZodString;
         protocol: z.ZodDefault<z.ZodEnum<{

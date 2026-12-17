@@ -155,7 +155,7 @@ export class ControlPlaneStore implements OnModuleDestroy {
     return this.sqlite.listWorkspaces().filter((w) => w.organisationId === organisationId);
   }
 
-  getCollectionForOrg(collectionId: string, organisationId: string): Collection | null {
+  getCollectionForOrg(collectionId: string | null, organisationId: string): Collection | null {
     const col = this.sqlite.getCollection(collectionId);
     if (!col) return null;
     const ws = this.getWorkspaceForOrg(col.workspaceId, organisationId);

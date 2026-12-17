@@ -80,7 +80,7 @@ let WorkspaceController = class WorkspaceController {
         }
         const collections = this.store.sqlite.listCollections(ws.id);
         const folders = collections.flatMap((c) => this.store.sqlite.listFolders(c.id));
-        const requests = collections.flatMap((c) => this.store.sqlite.listRequests(c.id));
+        const requests = this.store.sqlite.listWorkspaceRequests(ws.id);
         const environments = this.store.sqlite.listEnvironments(ws.id);
         const examples = requests.flatMap((r) => this.store.sqlite.listExamples(r.id));
         return {
@@ -117,7 +117,7 @@ let WorkspaceController = class WorkspaceController {
             }
         }
         const folders = collections.flatMap((c) => this.store.sqlite.listFolders(c.id));
-        const requests = collections.flatMap((c) => this.store.sqlite.listRequests(c.id));
+        const requests = [...this.store.sqlite.listWorkspaceRequests(targetWs.id), ...collections.filter(c => c.workspaceId !== targetWs.id).flatMap(c => this.store.sqlite.listRequests(c.id))];
         const examples = requests.flatMap((r) => this.store.sqlite.listExamples(r.id));
         return { items: collections, folders, requests, examples };
     }
@@ -410,16 +410,26 @@ let WorkspaceController = class WorkspaceController {
     }
     createRequest(req, rawBody) {
         const parsed = RequestDefinitionSchema.partial({ id: true }).parse(rawBody);
+        const ws = this.store.getWorkspaceForOrg(parsed.workspaceId, req.authUser.organisationId);
+        if (!ws)
+            throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
         const col = this.store.getCollectionForOrg(parsed.collectionId, req.authUser.organisationId);
-        if (!col)
+        if (parsed.collectionId !== null && (!col || col.workspaceId !== ws.id))
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+        if (parsed.folderId) {
+            const folder = this.store.getFolderForOrg(parsed.folderId, req.authUser.organisationId);
+            if (!col || !folder || folder.collectionId !== col.id || folder.workspaceId !== ws.id)
+                throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
+        }
         const existing = parsed.id ? this.store.sqlite.getRequest(parsed.id) : null;
-        if (existing && existing.workspaceId !== col.workspaceId)
+        if (existing && existing.workspaceId !== ws.id)
             throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
-        const saved = this.store.sqlite.saveRequest({ ...parsed, id: parsed.id || newId('req'), workspaceId: col.workspaceId });
+        if (existing)
+            throw new BadRequestException({ code: 'REQUEST_EXISTS', message: 'This request already exists. Save changes using its update endpoint.' });
+        const saved = this.store.sqlite.saveRequest({ ...parsed, id: parsed.id || newId('req'), workspaceId: ws.id });
         this.store.appendSyncEvent({
             organisationId: req.authUser.organisationId,
-            workspaceId: col.workspaceId,
+            workspaceId: ws.id,
             entityType: 'request',
             entityId: saved.id,
             action: 'create',
@@ -437,17 +447,21 @@ let WorkspaceController = class WorkspaceController {
         const bodyObj = (rawBody ?? {});
         if (bodyObj.workspaceId !== undefined && bodyObj.workspaceId !== existing.workspaceId)
             throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Request workspace cannot change' });
-        const targetCollectionId = typeof bodyObj.collectionId === 'string' ? bodyObj.collectionId : existing.collectionId;
+        const targetCollectionId = Object.hasOwn(bodyObj, 'collectionId') ? z.string().min(1).nullable().parse(bodyObj.collectionId) : existing.collectionId;
         const targetCollection = this.store.getCollectionForOrg(targetCollectionId, req.authUser.organisationId);
-        if (!targetCollection || targetCollection.workspaceId !== existing.workspaceId)
+        if (targetCollectionId !== null && (!targetCollection || targetCollection.workspaceId !== existing.workspaceId))
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
-        if (bodyObj.folderId) {
-            const folder = this.store.getFolderForOrg(String(bodyObj.folderId), req.authUser.organisationId);
-            if (!folder || folder.collectionId !== targetCollectionId)
+        const changingLocation = targetCollectionId !== existing.collectionId;
+        const folderId = changingLocation && !Object.hasOwn(bodyObj, 'folderId') ? null : (bodyObj.folderId === undefined ? existing.folderId : z.string().min(1).nullable().parse(bodyObj.folderId));
+        if (folderId) {
+            const folder = this.store.getFolderForOrg(folderId, req.authUser.organisationId);
+            if (!targetCollection || !folder || folder.collectionId !== targetCollectionId || folder.workspaceId !== existing.workspaceId)
                 throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
         }
         const expectedVersion = typeof bodyObj.expectedVersion === 'number' ? bodyObj.expectedVersion : undefined;
-        const merged = RequestDefinitionSchema.parse({ ...existing, ...bodyObj, id: existing.id });
+        if (changingLocation && expectedVersion === undefined)
+            throw new BadRequestException({ code: 'EXPECTED_VERSION_REQUIRED', message: 'Refresh this request before moving it.' });
+        const merged = RequestDefinitionSchema.parse({ ...existing, ...bodyObj, id: existing.id, collectionId: targetCollectionId, folderId });
         const saved = this.store.sqlite.saveRequest(merged, expectedVersion);
         this.store.sqlite.recordRevision({
             id: newId('rev'),
@@ -504,6 +518,9 @@ let WorkspaceController = class WorkspaceController {
         const existing = this.store.getRequestForOrg(parsed.requestId, req.authUser.organisationId);
         if (!existing)
             throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        const previous = parsed.id ? this.store.sqlite.getExample(parsed.id) : null;
+        if (previous && (previous.requestId !== existing.id || previous.workspaceId !== existing.workspaceId))
+            throw new NotFoundException({ code: 'EXAMPLE_NOT_FOUND', message: 'Example not found' });
         return this.store.sqlite.saveExample({ ...parsed, id: parsed.id || newId('ex'), workspaceId: existing.workspaceId });
     }
     updateExample(req, id, rawBody) {
@@ -1125,7 +1142,7 @@ let WorkspaceController = class WorkspaceController {
         const body = z.object({ content: z.string().max(2_000_000) }).parse(rawBody);
         const baseline = this.store.sqlite.getSpecBaseline(spec.id);
         const review = reviewSpecChanges(baseline?.content ?? spec.content, body.content, this.store.sqlite.getDesignRules(spec.workspaceId));
-        const requests = this.store.sqlite.listCollections(spec.workspaceId).flatMap(collection => this.store.sqlite.listRequests(collection.id));
+        const requests = this.store.sqlite.listWorkspaceRequests(spec.workspaceId);
         const affectedRequests = affectedRequestsForSpec(review.changes, requests);
         return { ...review, baseline: baseline ? { kind: 'approved', version: baseline.version, approvedBy: baseline.approvedBy } : { kind: 'saved', version: spec.version }, affectedRequests };
     }
@@ -1665,6 +1682,7 @@ let WorkspaceController = class WorkspaceController {
             const monitors = this.store.sqlite.listMonitors(ws.id);
             const specs = this.store.sqlite.listApiSpecs(ws.id);
             const runs = this.store.sqlite.listRunHistory(ws.id, 200);
+            totalRequests += this.store.sqlite.listWorkspaceRequests(ws.id).length;
             totalCollections += cols.length;
             totalEnvironments += envs.length;
             totalMonitors += monitors.length;
@@ -1681,7 +1699,6 @@ let WorkspaceController = class WorkspaceController {
             }
             for (const col of cols) {
                 const reqs = this.store.sqlite.listRequests(col.id);
-                totalRequests += reqs.length;
                 const lint = lintCollectionGovernance(col, reqs);
                 collectionScores.push({
                     collectionId: col.id,

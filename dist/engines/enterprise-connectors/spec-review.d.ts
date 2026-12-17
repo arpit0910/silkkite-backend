@@ -22,6 +22,6 @@ export declare function affectedRequestsForSpec(changes: Array<{
     id: string;
     name: string;
     method: string;
-    collectionId: string;
+    collectionId: string | null;
     hasAssertions: boolean;
 }[];

@@ -1,3 +1,5 @@
+import { ConflictException } from '@nestjs/common';
+import { HttpMonitorSchema } from '../services/http-monitor.js';
 import { runNegativeChecks } from '../engines/security/negative-tests.js';
 import { redactText } from '../engines/variable-engine/index.js';
 import { createManagedSecretProvider } from '../services/managed-vault.js';
@@ -118,9 +120,9 @@ export class ExecutionAndSyncController {
   async executeRequest(@Req() req: AuthedRequest, @Body() rawBody: unknown, @Res({ passthrough: true }) response: Response) {
     const payload = ExecuteRequestPayloadSchema.parse(rawBody);
     const col = this.store.sqlite.getCollection(payload.request.collectionId);
-    if (!col || col.workspaceId !== payload.request.workspaceId) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    if (payload.request.collectionId !== null && (!col || col.workspaceId !== payload.request.workspaceId)) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const storedRequest = this.store.sqlite.getRequest(payload.request.id);
-    if (storedRequest && storedRequest.workspaceId !== col.workspaceId) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+    if (storedRequest && storedRequest.workspaceId !== payload.request.workspaceId) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
     const wsByOrg = this.store.getWorkspaceForOrg(payload.request.workspaceId, req.authUser.organisationId);
     const isLinkedCol = !wsByOrg && this.store.sqlite.isUserLinkedToCollection(req.authUser.userId, payload.request.collectionId);
     const ws = wsByOrg ?? (isLinkedCol ? this.store.sqlite.listWorkspaces().find((w) => w.id === payload.request.workspaceId) : null);
@@ -136,7 +138,7 @@ export class ExecutionAndSyncController {
     response.once('close', onClose);
 
     const effectiveCollectionVars =
-      payload.collectionVariables.length > 0 ? payload.collectionVariables : (col?.variables ?? []);
+      col ? (payload.collectionVariables.length > 0 ? payload.collectionVariables : col.variables) : [];
 
     const vault = createManagedSecretProvider(this.store.sqlite, ws.id, wsByOrg ? req.authUser.userId : '');
     try {
@@ -157,7 +159,7 @@ export class ExecutionAndSyncController {
         allowUrlHost: async url => { vault.checkTarget(url); await validateExecutionTarget(url); },
         clientCertificates: wsByOrg ? this.store.sqlite.listClientCertificates(ws.id) : [],
         onScriptVariables: ({ collectionUpdates, collectionUnsets, environmentUpdates, environmentUnsets }) => {
-          const currentCol = wsByOrg ? this.store.getCollectionForOrg(col.id, req.authUser.organisationId) : null;
+          const currentCol = wsByOrg && col ? this.store.getCollectionForOrg(col.id, req.authUser.organisationId) : null;
           if (currentCol && (Object.keys(collectionUpdates).length > 0 || collectionUnsets.length > 0)) {
             const nextVars = currentCol.variables.filter((v) => !collectionUnsets.includes(v.key));
             for (const [k, v] of Object.entries(collectionUpdates)) {
@@ -863,6 +865,7 @@ export class ExecutionAndSyncController {
 
     for (const op of input.operations) {
       const dup = this.store.processedIdempotencyKeys.get(op.idempotencyKey);
+      if (dup && (dup.organisationId !== req.authUser.organisationId || dup.workspaceId !== ws.id)) throw new BadRequestException({ code: 'IDEMPOTENCY_SCOPE_MISMATCH', message: 'Use an idempotency key for this workspace.' });
       if (dup) {
         accepted.push({ operationId: op.operationId, revision: dup.revision, sequence: dup.sequence });
         continue;
@@ -870,6 +873,23 @@ export class ExecutionAndSyncController {
 
       if (op.entityType === 'request') {
         const existing = this.store.sqlite.getRequest(op.entityId);
+        if (existing && existing.workspaceId !== ws.id) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        if (op.action === 'create' && existing) throw new BadRequestException({ code: 'REQUEST_EXISTS', message: 'This request already exists.' });
+        if (op.action !== 'create' && !existing) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
+        let candidate: RequestDefinition | undefined;
+        if (op.action !== 'delete') {
+          const changes = (op.payload ?? {}) as Partial<RequestDefinition>;
+          if (changes.workspaceId !== undefined && changes.workspaceId !== ws.id) throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Request workspace cannot change.' });
+          const changedCollection = Object.hasOwn(changes, 'collectionId') && changes.collectionId !== existing?.collectionId;
+          candidate = RequestDefinitionSchema.parse({ ...existing, ...changes, id: op.entityId, workspaceId: ws.id,
+            ...(changedCollection && !Object.hasOwn(changes, 'folderId') ? { folderId: null } : {}) });
+          const collection = this.store.getCollectionForOrg(candidate.collectionId, req.authUser.organisationId);
+          if (candidate.collectionId !== null && (!collection || collection.workspaceId !== ws.id)) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+          if (candidate.folderId) {
+            const folder = this.store.getFolderForOrg(candidate.folderId, req.authUser.organisationId);
+            if (!collection || !folder || folder.workspaceId !== ws.id || folder.collectionId !== collection.id) throw new NotFoundException({ code: 'FOLDER_NOT_FOUND', message: 'Folder not found' });
+          }
+        }
         if ((op.action === 'update' || op.action === 'delete') && existing && existing.version !== op.baseRevision) {
           conflicts.push({
             operationId: op.operationId,
@@ -898,12 +918,7 @@ export class ExecutionAndSyncController {
           accepted.push({ operationId: op.operationId, revision: ev.revision, sequence: ev.sequence });
         } else {
           const saved = this.store.sqlite.saveRequest(
-            {
-              ...(existing ?? {}),
-              ...(op.payload as Partial<RequestDefinition>),
-              id: op.entityId,
-              workspaceId: ws.id,
-            } as RequestDefinition,
+            candidate!,
             existing ? op.baseRevision : undefined,
           );
           const ev = this.store.appendSyncEvent({
@@ -1262,7 +1277,30 @@ export class ExecutionAndSyncController {
   listMonitors(@Req() req: AuthedRequest, @Query('workspaceId') workspaceId: string) {
     const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
-    return { items: this.store.sqlite.listMonitors(ws.id) };
+    return { items: this.store.sqlite.listMonitors(ws.id), schedulerEnabled: process.env.MONITOR_SCHEDULER_ENABLED !== 'false' };
+  }
+
+  @Post('monitors/http')
+  @RequireRole('EDITOR')
+  createHttpMonitor(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const input = z.object({ workspaceId: z.string().min(1), name: z.string().trim().min(1).max(120), intervalMinutes: z.number().int().min(1).max(10080).default(15), target: HttpMonitorSchema, alertWebhookUrl: z.string().url().optional(), notifyEmail: z.boolean().default(false), policy: MonitorPolicySchema.optional() }).parse(rawBody);
+    const ws = this.store.getWorkspaceForOrg(input.workspaceId, req.authUser.organisationId);
+    if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    if (input.policy?.runnerId) throw new BadRequestException({ code: 'HTTP_RUNNER_UNSUPPORTED', message: 'Endpoint checks run from this backend.' });
+    if (this.store.sqlite.listMonitors(ws.id).length >= 100) throw new BadRequestException({ code: 'MONITOR_LIMIT', message: 'This workspace has reached its limit of 100 monitors.' });
+    const monitor = { id: newId('mon'), workspaceId: ws.id, collectionId: '', name: input.name, intervalMinutes: input.intervalMinutes, enabled: true, createdAt: new Date().toISOString() };
+    this.store.sqlite.createHttpMonitor(monitor, input.target, input.alertWebhookUrl ?? null, input.policy ?? MonitorPolicySchema.parse({}), input.notifyEmail ? req.authUser.email : null);
+    return { id: monitor.id };
+  }
+
+  @Post('monitors/:id/update')
+  @RequireRole('EDITOR')
+  updateMonitor(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId: string, @Body() rawBody: unknown) {
+    const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
+    if (!ws || !this.store.sqlite.listMonitors(workspaceId).some(m => m.id === id)) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+    const input = z.object({ name: z.string().trim().min(1).max(120), intervalMinutes: z.number().int().min(1).max(10080), enabled: z.boolean(), expectedVersion: z.number().int().min(1) }).parse(rawBody);
+    if (!this.store.sqlite.updateMonitorSettings(id, workspaceId, input.expectedVersion, input)) throw new ConflictException({ code: 'VERSION_CONFLICT', message: 'This monitor changed. Refresh and try again.' });
+    return { updated: true };
   }
 
   @Post('monitors')
@@ -1276,12 +1314,15 @@ export class ExecutionAndSyncController {
         intervalMinutes: z.number().int().min(1).max(10_080).default(60),
         alertWebhookUrl: z.string().url().optional(),
         policy: MonitorPolicySchema.optional(),
+        notifyEmail: z.boolean().default(false),
       })
       .parse(rawBody);
     const ws = this.store.getWorkspaceForOrg(input.workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
     const col = this.store.getCollectionForOrg(input.collectionId, req.authUser.organisationId);
     if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    if (input.policy?.runnerId && !this.store.sqlite.listRunnerNodes(ws.id).some(runner => runner.id === input.policy!.runnerId)) throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Choose a runner in this workspace.' });
+    if (this.store.sqlite.listMonitors(ws.id).length >= 100) throw new BadRequestException({ code: 'MONITOR_LIMIT', message: 'This workspace has reached its limit of 100 monitors.' });
     const monitor = {
       id: newId('mon'),
       workspaceId: ws.id,
@@ -1293,6 +1334,7 @@ export class ExecutionAndSyncController {
     };
     this.store.sqlite.saveMonitor(monitor);
     this.store.sqlite.configureMonitor(monitor.id, input.alertWebhookUrl ?? null);
+    this.store.sqlite.setMonitorEmail(monitor.id, input.notifyEmail ? req.authUser.email : null);
     this.store.sqlite.saveMonitorPolicy(monitor.id, input.policy ?? MonitorPolicySchema.parse({}));
     return monitor;
   }
@@ -1315,7 +1357,8 @@ export class ExecutionAndSyncController {
   monitorHistory(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId: string) {
     const workspace = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
     if (!workspace || !this.store.sqlite.listMonitors(workspaceId).some(monitor => monitor.id === id)) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
-    return { items: this.store.sqlite.listMonitorSamples(id), ...this.store.sqlite.getMonitorPolicy(id) };
+    const monitor = this.store.sqlite.monitorExecution(id)!;
+    return { items: this.store.sqlite.listMonitorSamples(id), ...this.store.sqlite.getMonitorPolicy(id), notifications: { emailEnabled: Boolean(monitor.notifyEmail), webhookConfigured: Boolean(monitor.alertWebhookUrl) } };
   }
 
   @Patch('monitors/:id/policy')
@@ -1324,10 +1367,30 @@ export class ExecutionAndSyncController {
     const workspace = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
     if (!workspace || !this.store.sqlite.listMonitors(workspaceId).some(monitor => monitor.id === id)) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
     const policy = MonitorPolicySchema.parse(rawBody);
+    if (policy.runnerId && this.store.sqlite.monitorTargetSummary(id).kind !== 'collection') throw new BadRequestException({ code: 'HTTP_RUNNER_UNSUPPORTED', message: 'Endpoint checks run from this backend.' });
     if (policy.runnerId && !this.store.sqlite.listRunnerNodes(workspaceId).some(runner => runner.id === policy.runnerId)) throw new NotFoundException({ code: 'RUNNER_NOT_FOUND', message: 'Choose a runner in this workspace.' });
     this.store.sqlite.saveMonitorPolicy(id, policy);
     return { policy };
   }
+
+  @Post('monitors/:id/notifications/update')
+  @RequireRole('EDITOR')
+  updateMonitorNotifications(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId: string, @Body() rawBody: unknown) {
+    const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
+    if (!ws || !this.store.sqlite.listMonitors(workspaceId).some(m => m.id === id)) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+    const input = z.object({ expectedVersion: z.number().int().min(1), notifyEmail: z.boolean(), alertWebhookUrl: z.string().url().nullable().optional() }).parse(rawBody);
+    if (!this.store.sqlite.updateMonitorNotifications(id, workspaceId, input.expectedVersion, input.notifyEmail ? req.authUser.email : null, input.alertWebhookUrl)) throw new ConflictException({ code: 'VERSION_CONFLICT', message: 'This monitor changed. Refresh and try again.' });
+    return { updated: true };
+  }
+
+  @Post('monitors/:id/policy/update')
+  @RequireRole('EDITOR')
+  updateMonitorPolicyPost(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId: string, @Body() body: unknown) {
+    return this.updateMonitorPolicy(req, id, workspaceId, body);
+  }
+  @Post('monitors/:id/remove')
+  @RequireRole('EDITOR')
+  deleteMonitorPost(@Req() req: AuthedRequest, @Param('id') id: string, @Query('workspaceId') workspaceId: string) { return this.deleteMonitor(req, id, workspaceId); }
 
   @Delete('monitors/:id')
   @RequireRole('EDITOR')
@@ -1338,6 +1401,9 @@ export class ExecutionAndSyncController {
   ) {
     const ws = this.store.getWorkspaceForOrg(workspaceId, req.authUser.organisationId);
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
+    const existing = this.store.sqlite.listMonitors(ws.id).find(monitor => monitor.id === id);
+    if (!existing) throw new NotFoundException({ code: 'MONITOR_NOT_FOUND', message: 'Monitor not found' });
+    if (existing.running) throw new ConflictException({ code: 'MONITOR_BUSY', message: 'Wait for the running check to finish before deleting.' });
     return { deleted: this.store.sqlite.deleteMonitor(ws.id, id) };
   }
 
@@ -1816,7 +1882,7 @@ export class ExecutionAndSyncController {
     if (!ws) throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
     if (body.request.workspaceId !== ws.id) throw new BadRequestException({ code: 'WORKSPACE_MISMATCH', message: 'Request workspace must match the selected workspace' });
     const col = this.store.getCollectionForOrg(body.request.collectionId, req.authUser.organisationId);
-    if (!col || col.workspaceId !== ws.id) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
+    if (body.request.collectionId !== null && (!col || col.workspaceId !== ws.id)) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
     const storedRequest = this.store.sqlite.getRequest(body.request.id);
     if (storedRequest && storedRequest.workspaceId !== ws.id) throw new NotFoundException({ code: 'REQUEST_NOT_FOUND', message: 'Request not found' });
     const allEnvs = this.store.sqlite.listEnvironments(ws.id);

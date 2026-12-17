@@ -1,3 +1,4 @@
+import { sendMonitorEmail } from './services/monitor-email.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -67,6 +68,13 @@ it('delivers a message through an authenticated local TLS SMTP server', async ()
         expect(message).toContain('To: developer@example.com');
         expect(message).toContain('Subject: Reset your SilkKite password');
         expect(message.replaceAll('=\n', '').replaceAll('=3D', '=')).toContain('https://silkkite.arogio.com/home#reset=');
+        message = '';
+        expect(await sendMonitorEmail('developer@example.com', 'API <production>', false)).toBe(true);
+        expect(message.replaceAll('=\n', '').replaceAll('=3D', '=')).toContain('API &lt;production&gt;');
+        expect(message).toContain('Your monitor needs attention');
+        message = '';
+        expect(await sendMonitorEmail('developer@example.com', 'API health', true)).toBe(true);
+        expect(message).toContain('Your monitor has recovered');
     }
     finally {
         await new Promise(resolve => server.close(() => resolve()));

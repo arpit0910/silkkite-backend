@@ -19,11 +19,12 @@ it('requires exact origin and token, executes locally, and blocks redirect escap
   const headers = { Origin: origin, 'X-SilkKite-Agent-Token': token, 'Content-Type': 'application/json' };
   expect((await fetch(agent + '/health', { headers })).status).toBe(200);
   expect((await fetch(agent + '/health', { headers: { ...headers, Origin: origin + '.evil' } })).status).toBe(403);
-  const execute = async (path: string) => {
-    const request = RequestDefinitionSchema.parse({ id: 'r', workspaceId: 'ws', collectionId: 'col', name: 'Local', method: 'GET', urlTemplate: target + path });
+  const execute = async (path: string, collectionId: string | null = 'col') => {
+    const request = RequestDefinitionSchema.parse({ id: 'r', workspaceId: 'ws', collectionId, name: 'Local', method: 'GET', urlTemplate: target + path });
     const response = await fetch(agent + '/execute', { method: 'POST', headers, body: JSON.stringify({ request, executionMode: 'local-agent', environmentVariables: [], collectionVariables: [], globalVariables: [], iterationData: {} }) });
     expect(response.status).toBe(200); return await response.json() as { status: string; body: unknown; error?: { code: string } };
   };
+  expect(await execute('/echo', null)).toMatchObject({ status: 'completed' });
   expect(await execute('/echo')).toMatchObject({ status: 'completed' });
   expect(await execute('/redirect')).toMatchObject({ status: 'failed', error: { code: 'LOCAL_AGENT_TARGET_BLOCKED' } });
 });

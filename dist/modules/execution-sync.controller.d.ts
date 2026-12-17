@@ -352,7 +352,17 @@ export declare class ExecutionAndSyncController {
             running: boolean;
             lastAlertStatus: string | null;
             createdAt: string;
+            version: number;
+            kind: string;
+            displayUrl: string | null;
         }[];
+        schedulerEnabled: boolean;
+    };
+    createHttpMonitor(req: AuthedRequest, rawBody: unknown): {
+        id: string;
+    };
+    updateMonitor(req: AuthedRequest, id: string, workspaceId: string, rawBody: unknown): {
+        updated: boolean;
     };
     createMonitor(req: AuthedRequest, rawBody: unknown): {
         id: string;
@@ -365,10 +375,27 @@ export declare class ExecutionAndSyncController {
     };
     triggerMonitor(req: AuthedRequest, id: string, workspaceId: string): Promise<{
         monitorId: string;
-        summary: CollectionRunSummary;
+        summary: {
+            status: string;
+            failedRequests: number;
+            items: never[];
+            runId: string;
+            totalIterations: number;
+            totalRequests: number;
+            passedRequests: number;
+            totalAssertions: number;
+            passedAssertions: number;
+            failedAssertions: number;
+            startedAt: string;
+            finishedAt: string;
+        };
         alertDispatched: boolean;
     }>;
     monitorHistory(req: AuthedRequest, id: string, workspaceId: string): {
+        notifications: {
+            emailEnabled: boolean;
+            webhookConfigured: boolean;
+        };
         policy: {
             runnerId: string | null;
             runnerTokenRef: string | null;
@@ -387,6 +414,8 @@ export declare class ExecutionAndSyncController {
             failedRequests: number;
             failedAssertions: number;
             createdAt: string;
+            reason: string | null;
+            statusCode: number | null;
         }[];
     };
     updateMonitorPolicy(req: AuthedRequest, id: string, workspaceId: string, rawBody: unknown): {
@@ -398,6 +427,22 @@ export declare class ExecutionAndSyncController {
             notifyRecovery: boolean;
             maintenanceUntil: string | null;
         };
+    };
+    updateMonitorNotifications(req: AuthedRequest, id: string, workspaceId: string, rawBody: unknown): {
+        updated: boolean;
+    };
+    updateMonitorPolicyPost(req: AuthedRequest, id: string, workspaceId: string, body: unknown): {
+        policy: {
+            runnerId: string | null;
+            runnerTokenRef: string | null;
+            failureThreshold: number;
+            cooldownMinutes: number;
+            notifyRecovery: boolean;
+            maintenanceUntil: string | null;
+        };
+    };
+    deleteMonitorPost(req: AuthedRequest, id: string, workspaceId: string): {
+        deleted: boolean;
     };
     deleteMonitor(req: AuthedRequest, id: string, workspaceId: string): {
         deleted: boolean;
@@ -475,7 +520,7 @@ export declare class ExecutionAndSyncController {
                 requests: {
                     id: string;
                     workspaceId: string;
-                    collectionId: string;
+                    collectionId: string | null;
                     folderId: string | null;
                     name: string;
                     protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -835,7 +880,7 @@ export declare class ExecutionAndSyncController {
                 requests: {
                     id: string;
                     workspaceId: string;
-                    collectionId: string;
+                    collectionId: string | null;
                     folderId: string | null;
                     name: string;
                     protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";

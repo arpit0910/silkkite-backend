@@ -1,3 +1,4 @@
+import { type HttpMonitor } from '../services/http-monitor.js';
 import { type SidebarPreferencesPatch } from '../contracts/sidebar-preferences.js';
 import { type DesignRules } from '../contracts/design-rules.js';
 import type { CollectionReview } from '../contracts/collection-review.js';
@@ -35,12 +36,12 @@ export declare class SqliteStorage {
     listWorkspaces(): Workspace[];
     upsertWorkspace(ws: Workspace): Workspace;
     listCollections(workspaceId: string): Collection[];
-    getCollection(id: string): Collection | null;
+    getCollection(id: string | null): Collection | null;
     getOrCreateCollectionCode(collectionId: string): string;
     getCollectionByCode(rawCode: string): Collection | null;
     linkUserToCollection(userId: string, collectionId: string): void;
     unlinkUserFromCollection(userId: string, collectionId: string): boolean;
-    isUserLinkedToCollection(userId: string, collectionId: string): boolean;
+    isUserLinkedToCollection(userId: string, collectionId: string | null): boolean;
     listCollectionJoinedUsers(collectionId: string): Array<{
         userId: string;
         email: string;
@@ -56,6 +57,7 @@ export declare class SqliteStorage {
     saveFolder(folder: Folder, expectedVersion?: number): Folder;
     deleteFolder(id: string): boolean;
     listRequests(collectionId: string): RequestDefinition[];
+    listWorkspaceRequests(workspaceId: string): RequestDefinition[];
     getRequest(id: string): RequestDefinition | null;
     private mapRequestRow;
     saveRequest(reqDef: RequestDefinition, expectedVersion?: number): RequestDefinition;
@@ -249,6 +251,22 @@ export declare class SqliteStorage {
     markInvitationAccepted(id: string): void;
     deleteInvitationsForEmail(organisationId: string, email: string, pendingOnly?: boolean): void;
     deleteInvitation(organisationId: string, id: string): boolean;
+    monitorTargetSummary(id: string): {
+        kind: string;
+        displayUrl: string;
+    } | {
+        kind: string;
+        displayUrl: null;
+    };
+    getHttpMonitor(id: string): HttpMonitor | null;
+    createHttpMonitor(monitor: Parameters<SqliteStorage['saveMonitor']>[0], config: HttpMonitor, alertUrl: string | null, policy: MonitorPolicy, email: string | null): void;
+    setMonitorEmail(id: string, email: string | null): void;
+    updateMonitorNotifications(id: string, workspaceId: string, expectedVersion: number, email: string | null, webhook: string | null | undefined): boolean;
+    updateMonitorSettings(id: string, workspaceId: string, expectedVersion: number, input: {
+        enabled: boolean;
+        intervalMinutes: number;
+        name: string;
+    }): boolean;
     configureMonitor(id: string, alertUrl: string | null): void;
     dueMonitorIds(now: string): string[];
     getMonitorPolicy(id: string): {
@@ -266,7 +284,7 @@ export declare class SqliteStorage {
     };
     saveMonitorPolicy(id: string, policy: MonitorPolicy): void;
     updateMonitorIncident(id: string, failures: number, incidentOpen: boolean, notifiedAt: string | null): void;
-    recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number): void;
+    recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number, reason?: string | null, statusCode?: number | null): void;
     listMonitorSamples(id: string): Array<{
         id: number;
         status: string;
@@ -274,6 +292,8 @@ export declare class SqliteStorage {
         failedRequests: number;
         failedAssertions: number;
         createdAt: string;
+        reason: string | null;
+        statusCode: number | null;
     }>;
     claimMonitor(id: string, owner: string, now: string, scheduled: boolean): boolean;
     monitorExecution(id: string): {
@@ -283,6 +303,7 @@ export declare class SqliteStorage {
         name: string;
         intervalMinutes: number;
         alertWebhookUrl: string | null;
+        notifyEmail: string | null;
     } | undefined;
     finishMonitor(id: string, owner: string, status: string, alertStatus: string | null): void;
     saveMonitor(m: {
@@ -309,6 +330,9 @@ export declare class SqliteStorage {
         running: boolean;
         lastAlertStatus: string | null;
         createdAt: string;
+        version: number;
+        kind: string;
+        displayUrl: string | null;
     }>;
     deleteMonitor(workspaceId: string, id: string): boolean;
     recordRevision(rev: {

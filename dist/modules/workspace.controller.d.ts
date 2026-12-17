@@ -448,7 +448,7 @@ export declare class WorkspaceController {
         requests: {
             id: string;
             workspaceId: string;
-            collectionId: string;
+            collectionId: string | null;
             folderId: string | null;
             name: string;
             protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -817,7 +817,7 @@ export declare class WorkspaceController {
         requests: {
             id: string;
             workspaceId: string;
-            collectionId: string;
+            collectionId: string | null;
             folderId: string | null;
             name: string;
             protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -1716,7 +1716,7 @@ export declare class WorkspaceController {
     createRequest(req: AuthedRequest, rawBody: unknown): {
         id: string;
         workspaceId: string;
-        collectionId: string;
+        collectionId: string | null;
         folderId: string | null;
         name: string;
         protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -1876,7 +1876,7 @@ export declare class WorkspaceController {
     updateRequest(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
         workspaceId: string;
-        collectionId: string;
+        collectionId: string | null;
         folderId: string | null;
         name: string;
         protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -2036,7 +2036,7 @@ export declare class WorkspaceController {
     updateRequestViaPost(req: AuthedRequest, id: string, rawBody: unknown): {
         id: string;
         workspaceId: string;
-        collectionId: string;
+        collectionId: string | null;
         folderId: string | null;
         name: string;
         protocol: "http" | "graphql" | "websocket" | "sse" | "grpc";
@@ -2597,7 +2597,7 @@ export declare class WorkspaceController {
             id: string;
             name: string;
             method: string;
-            collectionId: string;
+            collectionId: string | null;
             hasAssertions: boolean;
         }[];
         comparable: boolean;

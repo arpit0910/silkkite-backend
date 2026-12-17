@@ -1,4 +1,3 @@
-import type { CollectionRunSummary } from '../engines/collection-runner/index.js';
 import { type OnModuleInit, type OnModuleDestroy } from '@nestjs/common';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
 export declare class MonitorService implements OnModuleInit, OnModuleDestroy {
@@ -13,7 +12,20 @@ export declare class MonitorService implements OnModuleInit, OnModuleDestroy {
     tick(): Promise<void>;
     execute(id: string, scheduled: boolean): Promise<{
         monitorId: string;
-        summary: CollectionRunSummary;
+        summary: {
+            status: string;
+            failedRequests: number;
+            items: never[];
+            runId: string;
+            totalIterations: number;
+            totalRequests: number;
+            passedRequests: number;
+            totalAssertions: number;
+            passedAssertions: number;
+            failedAssertions: number;
+            startedAt: string;
+            finishedAt: string;
+        };
         alertDispatched: boolean;
     }>;
 }

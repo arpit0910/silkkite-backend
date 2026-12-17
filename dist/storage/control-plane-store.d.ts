@@ -25,7 +25,7 @@ export declare class ControlPlaneStore implements OnModuleDestroy {
     getMemberRole(organisationId: string, userId: string): Role | null;
     getWorkspaceForOrg(workspaceId: string, organisationId: string): Workspace | null;
     listWorkspacesForOrg(organisationId: string): Workspace[];
-    getCollectionForOrg(collectionId: string, organisationId: string): Collection | null;
+    getCollectionForOrg(collectionId: string | null, organisationId: string): Collection | null;
     getFolderForOrg(folderId: string, organisationId: string): Folder | null;
     getRequestForOrg(requestId: string, organisationId: string): RequestDefinition | null;
     getEnvironmentForOrg(envId: string, workspaceId: string, organisationId: string): Environment | null;

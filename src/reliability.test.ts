@@ -1,3 +1,5 @@
+import * as requestEngine from './engines/request-engine/index.js';
+import type { RunResult } from './contracts/index.js';
 import 'reflect-metadata';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,9 +44,9 @@ describe('durable monitors and backups', () => {
       store.sqlite.saveCollection(CollectionSchema.parse({ id: 'col', workspaceId: 'ws', name: 'Test' }));
       store.sqlite.saveMonitor(monitor); store.sqlite.configureMonitor('mon', 'http://127.0.0.1:9999/alert');
       const run = vi.spyOn(runner, 'runCollection').mockResolvedValue({ runId: 'mrun', status: 'completed', totalIterations: 1, totalRequests: 1, passedRequests: 0, failedRequests: 1, totalAssertions: 0, passedAssertions: 0, failedAssertions: 0, items: [], startedAt: '', finishedAt: '' });
-      const send = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 500 }));
+      const send = vi.spyOn(requestEngine, 'prepareAndExecuteHttpRequest').mockResolvedValue({ statusCode: 500, error: null } as RunResult);
       await new MonitorService(store).tick();
-      expect(run).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ redirect: 'error' }));
+      expect(run).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledWith(expect.objectContaining({ allowUrlHost: expect.any(Function), request: expect.objectContaining({ settings: expect.objectContaining({ followRedirects: false, verifyTls: true }) }) }));
       expect(store.sqlite.listMonitors('ws')[0]).toMatchObject({ lastStatus: 'failed', lastAlertStatus: 'failed (HTTP 500)', running: false });
       await new MonitorService(store).tick(); expect(run).toHaveBeenCalledTimes(1);
     } finally { store.onModuleDestroy(); }

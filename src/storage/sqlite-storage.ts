@@ -1,3 +1,5 @@
+import { sealSecret, openSecret } from '../auth/encryption.js';
+import { HttpMonitorSchema, type HttpMonitor } from '../services/http-monitor.js';
 import { SidebarPreferencesSchema, mergeSidebarPreferences, type SidebarPreferencesPatch } from '../contracts/sidebar-preferences.js';
 import { DesignRulesSchema, type DesignRules } from '../contracts/design-rules.js';
 import type { CollectionReview } from '../contracts/collection-review.js';
@@ -475,6 +477,28 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
       ),
       preferences_json = json_remove(preferences_json, '$.theme', '$.density', '$.responseLayout');
   ` },
+  { version: 20, name: '020_http_monitors', sql: `
+    ALTER TABLE monitors ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE monitors ADD COLUMN notify_email TEXT;
+    CREATE TABLE monitor_targets (monitor_id TEXT PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE, kind TEXT NOT NULL, display_url TEXT NOT NULL, config_ciphertext TEXT NOT NULL);
+    ALTER TABLE monitor_samples ADD COLUMN reason TEXT;
+    ALTER TABLE monitor_samples ADD COLUMN status_code INTEGER;
+  ` },
+  { version: 21, name: '021_workspace_requests', sql: `
+    CREATE TABLE requests_next (
+      id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, collection_id TEXT, folder_id TEXT,
+      name TEXT NOT NULL, protocol TEXT NOT NULL DEFAULT 'http', method TEXT NOT NULL DEFAULT 'GET', url_template TEXT NOT NULL DEFAULT '',
+      config_json TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE,
+      CHECK (collection_id IS NOT NULL OR folder_id IS NULL)
+    );
+    INSERT INTO requests_next SELECT id, workspace_id, collection_id, folder_id, name, protocol, method, url_template, config_json, sort_order, version, created_at, updated_at FROM requests;
+    DROP TABLE requests;
+    ALTER TABLE requests_next RENAME TO requests;
+    CREATE INDEX idx_requests_workspace ON requests(workspace_id, collection_id, sort_order);
+  ` },
+
 ];
 
 export class ConflictError extends Error {
@@ -552,9 +576,12 @@ export class SqliteStorage {
     );
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.version)) continue;
+      // Rebuilding requests must preserve dependent saved examples without cascading deletes.
+      if (migration.version === 21) this.db.exec('PRAGMA foreign_keys = OFF');
       this.db.exec('BEGIN;');
       try {
         this.db.exec(migration.sql);
+        if (migration.version === 21 && this.db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Workspace request migration failed foreign key validation.');
         this.db
           .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
           .run(migration.version, migration.name, new Date().toISOString());
@@ -562,7 +589,7 @@ export class SqliteStorage {
       } catch (err) {
         this.db.exec('ROLLBACK;');
         throw err;
-      }
+      } finally { if (migration.version === 21) this.db.exec('PRAGMA foreign_keys = ON'); }
     }
   }
 
@@ -646,7 +673,8 @@ export class SqliteStorage {
     );
   }
 
-  getCollection(id: string): Collection | null {
+  getCollection(id: string | null): Collection | null {
+    if (id === null) return null;
     const r = this.db.prepare('SELECT * FROM collections WHERE id = ?').get(id) as
       | Record<string, unknown>
       | undefined;
@@ -711,7 +739,8 @@ export class SqliteStorage {
     return res.changes > 0;
   }
 
-  isUserLinkedToCollection(userId: string, collectionId: string): boolean {
+  isUserLinkedToCollection(userId: string, collectionId: string | null): boolean {
+    if (collectionId === null) return false;
     const row = this.db
       .prepare('SELECT 1 FROM collection_links WHERE user_id = ? AND collection_id = ?')
       .get(userId, collectionId);
@@ -959,6 +988,10 @@ export class SqliteStorage {
       .prepare('SELECT * FROM requests WHERE collection_id = ? ORDER BY sort_order ASC, created_at ASC')
       .all(collectionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRequestRow(r));
+  }
+
+  listWorkspaceRequests(workspaceId: string): RequestDefinition[] {
+    return (this.db.prepare('SELECT * FROM requests WHERE workspace_id = ? ORDER BY sort_order, created_at').all(workspaceId) as Array<Record<string, unknown>>).map(row => this.mapRequestRow(row));
   }
 
   getRequest(id: string): RequestDefinition | null {
@@ -1721,6 +1754,39 @@ export class SqliteStorage {
     return res.changes > 0;
   }
 
+  monitorTargetSummary(id: string) {
+    const row = this.db.prepare('SELECT kind, display_url AS displayUrl FROM monitor_targets WHERE monitor_id = ?').get(id) as { kind: string; displayUrl: string } | undefined;
+    return row ?? { kind: 'collection', displayUrl: null };
+  }
+  getHttpMonitor(id: string): HttpMonitor | null {
+    const row = this.db.prepare('SELECT config_ciphertext FROM monitor_targets WHERE monitor_id = ?').get(id) as { config_ciphertext: string } | undefined;
+    return row ? HttpMonitorSchema.parse(JSON.parse(openSecret(row.config_ciphertext, `monitor:${id}`))) : null;
+  }
+  createHttpMonitor(monitor: Parameters<SqliteStorage['saveMonitor']>[0], config: HttpMonitor, alertUrl: string | null, policy: MonitorPolicy, email: string | null) {
+    const ciphertext = sealSecret(JSON.stringify(config), `monitor:${monitor.id}`);
+    const url = new URL(config.url);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.saveMonitor(monitor);
+      this.configureMonitor(monitor.id, alertUrl);
+      this.saveMonitorPolicy(monitor.id, policy);
+      this.db.prepare('INSERT INTO monitor_targets (monitor_id, kind, display_url, config_ciphertext) VALUES (?, ?, ?, ?)').run(monitor.id, config.kind, `${url.origin}${url.pathname}`, ciphertext);
+      this.db.prepare('UPDATE monitors SET notify_email = ? WHERE id = ?').run(email, monitor.id);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  setMonitorEmail(id: string, email: string | null) { this.db.prepare('UPDATE monitors SET notify_email = ? WHERE id = ?').run(email, id); }
+  updateMonitorNotifications(id: string, workspaceId: string, expectedVersion: number, email: string | null, webhook: string | null | undefined) {
+    return this.db.prepare(`UPDATE monitors SET notify_email = ?, alert_webhook_url = CASE WHEN ? = 1 THEN ? ELSE alert_webhook_url END,
+      version = version + 1 WHERE id = ? AND workspace_id = ? AND version = ?`).run(email, webhook === undefined ? 0 : 1, webhook ?? null, id, workspaceId, expectedVersion).changes > 0;
+  }
+  updateMonitorSettings(id: string, workspaceId: string, expectedVersion: number, input: { enabled: boolean; intervalMinutes: number; name: string }) {
+    const result = this.db.prepare(`UPDATE monitors SET enabled = ?, interval_minutes = ?, name = ?, version = version + 1,
+      next_run_at = CASE WHEN enabled = 0 AND ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHEN interval_minutes != ? THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+' || ? || ' minutes') ELSE next_run_at END
+      WHERE id = ? AND workspace_id = ? AND version = ?`).run(input.enabled ? 1 : 0, input.intervalMinutes, input.name, input.enabled ? 1 : 0, input.intervalMinutes, input.intervalMinutes, id, workspaceId, expectedVersion);
+    return result.changes > 0;
+  }
+
   configureMonitor(id: string, alertUrl: string | null) {
     this.db.prepare("UPDATE monitors SET alert_webhook_url = ?, next_run_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+' || interval_minutes || ' minutes') WHERE id = ?")
       .run(alertUrl, id);
@@ -1741,12 +1807,12 @@ export class SqliteStorage {
     if (!this.db.prepare('SELECT monitor_id FROM monitor_policies WHERE monitor_id = ?').get(id)) this.saveMonitorPolicy(id, this.getMonitorPolicy(id).policy);
     this.db.prepare('UPDATE monitor_policies SET failures = ?, incident_open = ?, last_notified_at = ? WHERE monitor_id = ?').run(failures, incidentOpen ? 1 : 0, notifiedAt, id);
   }
-  recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number) {
-    this.db.prepare('INSERT INTO monitor_samples (monitor_id, status, total_ms, failed_requests, failed_assertions, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, status, Number.isFinite(totalMs) ? Math.max(0, totalMs) : 0, failedRequests, failedAssertions, new Date().toISOString());
+  recordMonitorSample(id: string, status: string, totalMs: number, failedRequests: number, failedAssertions: number, reason: string | null = null, statusCode: number | null = null) {
+    this.db.prepare('INSERT INTO monitor_samples (monitor_id, status, total_ms, failed_requests, failed_assertions, created_at, reason, status_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, status, Number.isFinite(totalMs) ? Math.max(0, totalMs) : 0, failedRequests, failedAssertions, new Date().toISOString(), reason, statusCode);
     this.db.prepare('DELETE FROM monitor_samples WHERE monitor_id = ? AND id NOT IN (SELECT id FROM monitor_samples WHERE monitor_id = ? ORDER BY id DESC LIMIT 500)').run(id, id);
   }
   listMonitorSamples(id: string) {
-    return this.db.prepare('SELECT id, status, total_ms AS totalMs, failed_requests AS failedRequests, failed_assertions AS failedAssertions, created_at AS createdAt FROM monitor_samples WHERE monitor_id = ? ORDER BY id DESC LIMIT 100').all(id) as Array<{ id: number; status: string; totalMs: number; failedRequests: number; failedAssertions: number; createdAt: string }>;
+    return this.db.prepare('SELECT id, status, total_ms AS totalMs, failed_requests AS failedRequests, failed_assertions AS failedAssertions, created_at AS createdAt, reason, status_code AS statusCode FROM monitor_samples WHERE monitor_id = ? ORDER BY id DESC LIMIT 100').all(id) as Array<{ id: number; status: string; totalMs: number; failedRequests: number; failedAssertions: number; createdAt: string; reason: string | null; statusCode: number | null }>;
   }
 
   claimMonitor(id: string, owner: string, now: string, scheduled: boolean) {
@@ -1757,8 +1823,8 @@ export class SqliteStorage {
 
   monitorExecution(id: string) {
     return this.db.prepare(`SELECT id, workspace_id AS workspaceId, collection_id AS collectionId, name,
-      interval_minutes AS intervalMinutes, alert_webhook_url AS alertWebhookUrl FROM monitors WHERE id = ?`).get(id) as {
-        id: string; workspaceId: string; collectionId: string; name: string; intervalMinutes: number; alertWebhookUrl: string | null;
+      interval_minutes AS intervalMinutes, alert_webhook_url AS alertWebhookUrl, notify_email AS notifyEmail FROM monitors WHERE id = ?`).get(id) as {
+        id: string; workspaceId: string; collectionId: string; name: string; intervalMinutes: number; alertWebhookUrl: string | null; notifyEmail: string | null;
       } | undefined;
   }
 
@@ -1812,10 +1878,11 @@ export class SqliteStorage {
     running: boolean;
     lastAlertStatus: string | null;
     createdAt: string;
+    version: number; kind: string; displayUrl: string | null;
   }> {
     const rows = this.db
       .prepare(
-        `SELECT id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at, next_run_at, lease_until, last_alert_status
+        `SELECT id, workspace_id, collection_id, name, interval_minutes, enabled, last_run_at, last_status, created_at, next_run_at, lease_until, last_alert_status, version
          FROM monitors WHERE workspace_id = ? ORDER BY created_at DESC`,
       )
       .all(workspaceId) as Array<{
@@ -1831,11 +1898,14 @@ export class SqliteStorage {
       lease_until: string | null;
       last_alert_status: string | null;
       created_at: string;
+      version: number;
     }>;
     return rows.map((r) => ({
       id: r.id,
       workspaceId: r.workspace_id,
       collectionId: r.collection_id,
+      version: r.version,
+      ...this.monitorTargetSummary(r.id),
       name: r.name,
       intervalMinutes: r.interval_minutes,
       enabled: Boolean(r.enabled),
@@ -1849,10 +1919,17 @@ export class SqliteStorage {
   }
 
   deleteMonitor(workspaceId: string, id: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM monitors WHERE id = ? AND workspace_id = ?')
-      .run(id, workspaceId);
-    return res.changes > 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db.prepare('DELETE FROM monitors WHERE id = ? AND workspace_id = ?').run(id, workspaceId);
+      if (res.changes > 0) {
+        this.db.prepare('DELETE FROM monitor_targets WHERE monitor_id = ?').run(id);
+        this.db.prepare('DELETE FROM monitor_samples WHERE monitor_id = ?').run(id);
+        this.db.prepare('DELETE FROM monitor_policies WHERE monitor_id = ?').run(id);
+      }
+      this.db.exec('COMMIT');
+      return res.changes > 0;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   recordRevision(rev: {
