@@ -972,7 +972,7 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             });
         }
     }
-    async invokeGrpc(rawBody) {
+    async invokeGrpc(rawBody, response) {
         const input = z
             .object({
             url: z.string().url(),
@@ -982,7 +982,16 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             timeoutMs: z.number().int().min(200).max(15000).optional(),
         })
             .parse(rawBody);
-        return invokeGrpcUnary({ ...input, allowUrlHost: validateExecutionTarget });
+        const controller = new AbortController();
+        const onClose = () => { if (!response.writableEnded)
+            controller.abort(); };
+        response.once('close', onClose);
+        try {
+            return await invokeGrpcUnary({ ...input, signal: controller.signal, allowUrlHost: validateExecutionTarget });
+        }
+        finally {
+            response.off('close', onClose);
+        }
     }
     recordMockLog(workspaceId, method, path, statusCode, stateful) {
         const list = this.mockLogs.get(workspaceId) ?? [];
@@ -1871,8 +1880,9 @@ __decorate([
     Post('protocols/grpc/invoke'),
     RequireRole('TESTER'),
     __param(0, Body()),
+    __param(1, Res({ passthrough: true })),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object]),
+    __metadata("design:paramtypes", [Object, Object]),
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "invokeGrpc", null);
 __decorate([

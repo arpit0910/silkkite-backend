@@ -10,6 +10,22 @@ import { validateExecutionTarget } from './engines/request-engine/egress.js';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
+it.each(['sse', 'websocket'])('pins the actual %s socket DNS answer before contacting a rebound private target', async protocol => {
+  vi.stubEnv('ALLOW_LOCALHOST_EXECUTION', 'false'); vi.stubEnv('REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS', 'false');
+  let hits = 0;
+  const server = http.createServer((_req, res) => { hits++; res.end('data: denied\n\n'); });
+  server.on('upgrade', (_req, socket) => { hits++; socket.destroy(); });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  vi.mocked(resolveHost).mockImplementation((async () => [{ address: '93.184.216.34', family: 4 }]) as unknown as typeof resolveHost);
+  const lookup: LookupFunction = (_hostname, options, callback) => { if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]); else callback(null, '127.0.0.1', 4); };
+  vi.spyOn(dns, 'lookup').mockImplementation(lookup as typeof dns.lookup);
+  const port = (server.address() as AddressInfo).port;
+  try {
+    await expect(protocol === 'sse' ? inspectSseStream({ url: `http://localhost:${port}`, allowUrlHost: validateExecutionTarget }) : inspectWebSocket({ url: `ws://localhost:${port}`, allowUrlHost: validateExecutionTarget })).rejects.toThrow();
+    expect(hits).toBe(0);
+  } finally { vi.restoreAllMocks(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+});
+
 it('cancels an open SSE stream and closes its fixture connection', async () => {
   let disconnected!: () => void;
   const closed = new Promise<void>(resolve => { disconnected = resolve; });

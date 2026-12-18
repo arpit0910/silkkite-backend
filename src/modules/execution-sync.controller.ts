@@ -1038,7 +1038,7 @@ export class ExecutionAndSyncController {
 
   @Post('protocols/grpc/invoke')
   @RequireRole('TESTER')
-  async invokeGrpc(@Body() rawBody: unknown) {
+  async invokeGrpc(@Body() rawBody: unknown, @Res({ passthrough: true }) response: Response) {
     const input = z
       .object({
         url: z.string().url(),
@@ -1048,7 +1048,11 @@ export class ExecutionAndSyncController {
         timeoutMs: z.number().int().min(200).max(15000).optional(),
       })
       .parse(rawBody);
-    return invokeGrpcUnary({ ...input, allowUrlHost: validateExecutionTarget });
+    const controller = new AbortController();
+    const onClose = () => { if (!response.writableEnded) controller.abort(); };
+    response.once('close', onClose);
+    try { return await invokeGrpcUnary({ ...input, signal: controller.signal, allowUrlHost: validateExecutionTarget }); }
+    finally { response.off('close', onClose); }
   }
 
   private recordMockLog(workspaceId: string, method: string, path: string, statusCode: number, stateful: boolean) {

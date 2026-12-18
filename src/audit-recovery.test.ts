@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import type { SMTPServerSession } from 'smtp-server';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -12,6 +12,42 @@ import { EmailSandboxService } from './email/email-sandbox.service.js';
 import type { SyncGateway } from './modules/sync.gateway.js';
 
 afterEach(() => vi.unstubAllEnvs());
+it('recovers committed SQLite WAL data after SIGKILL and rolls back an interrupted edit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'silkkite-audit-crash-'));
+  const target = join(dir, 'crash.sqlite');
+  const source = `
+    import { DatabaseSync } from 'node:sqlite';
+    import { ControlPlaneStore } from './src/storage/control-plane-store.ts';
+    const store = new ControlPlaneStore(process.argv[1]);
+    store.sqlite.createUser({ id: 'crash-fixture', email: 'crash@example.test', displayName: 'Committed name', passwordHash: 'fixture-only', createdAt: new Date().toISOString() });
+    const pending = new DatabaseSync(process.argv[1]);
+    pending.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE');
+    pending.prepare('UPDATE users SET display_name = ? WHERE id = ?').run('Uncommitted name', 'crash-fixture');
+    process.send('uncommitted-edit-ready');
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source, target], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
+  let stderr = ''; child.stderr?.on('data', chunk => { stderr += String(chunk); });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Crash fixture did not become ready')), 10_000);
+      child.once('message', value => { clearTimeout(timer); if (value === 'uncommitted-edit-ready') resolve(); else reject(new Error('Unexpected crash fixture message')); });
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('exit', () => { clearTimeout(timer); reject(new Error(`Crash fixture exited early: ${stderr}`)); });
+    });
+    expect(child.kill('SIGKILL')).toBe(true); await exited;
+    const recovered = new ControlPlaneStore(target);
+    try { expect(recovered.sqlite.findUserById('crash-fixture')?.displayName).toBe('Committed name'); }
+    finally { recovered.onModuleDestroy(); }
+    const db = new DatabaseSync(target);
+    try { expect(db.prepare('PRAGMA integrity_check').get()).toMatchObject({ integrity_check: 'ok' }); expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]); }
+    finally { db.close(); }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exited; }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15_000);
 it('runs the offline restore CLI and recovers captured MIME, attachments, credentials and pre-restore safety copy', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'silkkite-audit-restore-'));
   vi.stubEnv('MASTER_KEY_ENCRYPTION_KEY', 'synthetic-audit-recovery-key'); vi.stubEnv('BACKUP_DIR', join(dir, 'backups'));

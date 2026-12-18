@@ -51,6 +51,7 @@ export declare function invokeGrpcUnary(params: {
     method: string;
     payload: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
     allowUrlHost?: (url: URL) => Promise<void> | void;
 }): Promise<{
     grpcStatus: string;

@@ -1,9 +1,41 @@
 import http2 from 'node:http2';
-import { Agent, fetch, WebSocket } from 'undici';
+import { Agent, buildConnector, fetch, WebSocket } from 'undici';
 import { executionLookup, validateExecutionTarget } from '../request-engine/egress.js';
 const MAX_STREAM_BYTES = 2_097_152;
 function streamAgent(policy) {
-    return new Agent({ webSocket: { maxPayloadSize: MAX_STREAM_BYTES, maxFragments: 1000 }, connect: policy === validateExecutionTarget ? { lookup: executionLookup } : {} });
+    const sockets = new Set();
+    let disposed = false;
+    const connect = buildConnector(policy === validateExecutionTarget ? { lookup: executionLookup } : {});
+    const dispatcher = new Agent({
+        webSocket: { maxPayloadSize: MAX_STREAM_BYTES, maxFragments: 1000 },
+        connect(options, callback) {
+            connect(options, (error, socket) => {
+                if (error) {
+                    callback(error, null);
+                    return;
+                }
+                if (!socket) {
+                    callback(new Error('Stream connector returned no socket'), null);
+                    return;
+                }
+                sockets.add(socket);
+                socket.once('close', () => sockets.delete(socket));
+                if (disposed) {
+                    socket.destroy();
+                    callback(new Error('Stream connection cancelled'), null);
+                    return;
+                }
+                callback(null, socket);
+            });
+        },
+    });
+    return { dispatcher, destroy: () => {
+            disposed = true;
+            // Upgraded WebSocket sockets are no longer owned by the Agent's HTTP pool.
+            for (const socket of sockets)
+                socket.destroy();
+            return dispatcher.destroy();
+        } };
 }
 export async function inspectSseStream(params) {
     const target = new URL(params.url);
@@ -13,7 +45,8 @@ export async function inspectSseStream(params) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 5000);
     const signal = AbortSignal.any([params.signal ?? new AbortController().signal, controller.signal]);
-    const dispatcher = streamAgent(params.allowUrlHost);
+    const transport = streamAgent(params.allowUrlHost);
+    const { dispatcher } = transport;
     try {
         const res = await fetch(target.toString(), {
             headers: { Accept: 'text/event-stream', ...(params.headers ?? {}) },
@@ -68,7 +101,7 @@ export async function inspectSseStream(params) {
     finally {
         clearTimeout(timeout);
         controller.abort();
-        await dispatcher.close();
+        await transport.destroy();
     }
 }
 export async function inspectWebSocket(params) {
@@ -83,7 +116,8 @@ export async function inspectWebSocket(params) {
     const maxMessages = Math.min(params.maxMessages ?? 50, 200);
     const timeoutMs = params.timeoutMs ?? 3000;
     const records = [];
-    const dispatcher = streamAgent(params.allowUrlHost);
+    const transport = streamAgent(params.allowUrlHost);
+    const { dispatcher } = transport;
     return new Promise((resolve, reject) => {
         const ws = new WebSocket(target.toString(), { dispatcher });
         let settled = false;
@@ -103,7 +137,7 @@ export async function inspectWebSocket(params) {
             catch {
                 // ignore close errors
             }
-            void dispatcher.destroy();
+            void transport.destroy();
             resolve({ connected, messages: records, closeCode });
         };
         const onAbort = () => finish();
@@ -149,7 +183,7 @@ export async function inspectWebSocket(params) {
             if (timer)
                 clearTimeout(timer);
             params.signal?.removeEventListener('abort', onAbort);
-            void dispatcher.destroy();
+            void transport.destroy();
             reject(new Error('WebSocket connection failed'));
         });
     });
@@ -178,12 +212,14 @@ export function parseProtoSchema(protoText) {
     return { packageName: pkgMatch?.[1] ?? '', services };
 }
 export async function invokeGrpcUnary(params) {
+    params.signal?.throwIfAborted();
     const target = new URL(params.url);
     if (target.protocol !== 'http:' && target.protocol !== 'https:') {
         throw new Error('gRPC target URL must use http:// or https://');
     }
     if (params.allowUrlHost)
         await params.allowUrlHost(target);
+    params.signal?.throwIfAborted();
     const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 5000, 200), 15000);
     const bodyBytes = Buffer.from(params.payload, 'utf8');
     if (bodyBytes.length > MAX_STREAM_BYTES)
@@ -195,15 +231,22 @@ export async function invokeGrpcUnary(params) {
     const path = `/${params.service}/${params.method}`;
     return await new Promise((resolve, reject) => {
         const client = http2.connect(target.origin, params.allowUrlHost === validateExecutionTarget ? { lookup: executionLookup } : {});
-        const timer = setTimeout(() => {
-            client.destroy();
-            reject(new Error(`gRPC request timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-        client.on('error', (err) => {
+        let settled = false;
+        const finish = (error, result) => {
+            if (settled)
+                return;
+            settled = true;
             clearTimeout(timer);
-            client.close();
-            reject(err);
-        });
+            params.signal?.removeEventListener('abort', onAbort);
+            client.destroy();
+            if (error)
+                reject(error);
+            else
+                resolve(result);
+        };
+        const onAbort = () => finish(new Error('gRPC request cancelled'));
+        const timer = setTimeout(() => finish(new Error(`gRPC request timed out after ${timeoutMs}ms`)), timeoutMs);
+        client.on('error', err => finish(err));
         const req = client.request({
             ':method': 'POST',
             ':path': path,
@@ -213,7 +256,7 @@ export async function invokeGrpcUnary(params) {
         const chunks = [];
         let bytes = 0;
         const resHeaders = {};
-        let grpcStatus = '0';
+        let grpcStatus;
         req.on('response', (headers) => {
             for (const [k, v] of Object.entries(headers)) {
                 if (v !== undefined)
@@ -231,25 +274,37 @@ export async function invokeGrpcUnary(params) {
         req.on('data', (chunk) => {
             bytes += chunk.byteLength;
             if (bytes > MAX_STREAM_BYTES) {
-                clearTimeout(timer);
-                client.destroy();
-                reject(new Error('gRPC response exceeds the 2 MB limit'));
+                finish(new Error('gRPC response exceeds the 2 MB limit'));
                 return;
             }
             chunks.push(chunk);
         });
         req.on('end', () => {
-            clearTimeout(timer);
-            client.close();
+            if (settled)
+                return;
+            if (resHeaders[':status'] !== '200') {
+                finish(new Error(`gRPC transport returned HTTP ${resHeaders[':status'] ?? 'unknown'}`));
+                return;
+            }
+            if (grpcStatus === undefined || !/^(?:[0-9]|1[0-6])$/.test(grpcStatus)) {
+                finish(new Error('gRPC response is missing a valid grpc-status'));
+                return;
+            }
             const raw = Buffer.concat(chunks);
-            const text = raw.length > 5 ? raw.subarray(5).toString('utf8') : raw.toString('utf8');
-            resolve({ grpcStatus, responseText: text, headers: resHeaders });
+            if (raw.length > 0 && (raw.length < 5 || raw[0] !== 0 || raw.readUInt32BE(1) !== raw.length - 5)) {
+                finish(new Error('Invalid or unsupported unary gRPC response frame'));
+                return;
+            }
+            finish(undefined, { grpcStatus, responseText: raw.subarray(5).toString('utf8'), headers: resHeaders });
         });
         req.on('error', (err) => {
-            clearTimeout(timer);
-            client.close();
-            reject(err);
+            finish(err);
         });
+        params.signal?.addEventListener('abort', onAbort, { once: true });
+        if (params.signal?.aborted) {
+            onAbort();
+            return;
+        }
         req.end(frame);
     });
 }

@@ -22,7 +22,7 @@ beforeAll(async () => {
   const app = await NestFactory.create(AppModule, { logger: false });
   app.setGlobalPrefix('api/v1'); await app.listen(0, '127.0.0.1'); close = () => app.close(); api = `${await app.getUrl()}/api/v1`;
   const store = app.get(ControlPlaneStore);
-  for (const [name, org, role] of [['owner', 'a', 'OWNER'], ['other', 'b', 'OWNER'], ['viewer', 'a', 'VIEWER'], ['tester', 'a', 'TESTER']] as const) {
+  for (const [name, org, role] of [['owner', 'a', 'OWNER'], ['other', 'b', 'OWNER'], ['viewer', 'a', 'VIEWER'], ['tester', 'a', 'TESTER'], ['admin', 'a', 'ADMIN'], ['editor', 'a', 'EDITOR'], ['other-admin', 'b', 'ADMIN'], ['other-editor', 'b', 'EDITOR'], ['other-tester', 'b', 'TESTER'], ['other-viewer', 'b', 'VIEWER']] as const) {
     const user = { userId: name, email: `${name}@audit.test`, displayName: name, organisationId: org, role };
     store.ensureOrg({ id: org, name: org, slug: org, createdAt: new Date().toISOString() }, user); tokens[name] = signSessionToken(user);
   }
@@ -43,6 +43,21 @@ it('does not expose an unregistered globally named capture to another organisati
 
 it('requires tester permission before gRPC can invoke a target', async () => {
   expect((await call('viewer', '/protocols/grpc/invoke', { url: sink, service: 'Fixture', method: 'Read', payload: '{}' })).status).toBe(403);
+});
+
+it('allows administrators/editors to manage captures while enforcing tenant isolation for every foreign role', async () => {
+  for (const actor of ['admin', 'editor']) {
+    const created = await call(actor, '/hooks/register', { workspaceId: 'ws-a' });
+    expect(created.status).toBe(201);
+    const { token } = await created.json() as { token: string };
+    expect((await call('', `/hooks/${token}`, { message: 'synthetic' })).status).toBe(200);
+    for (const foreign of ['other', 'other-admin', 'other-editor', 'other-tester', 'other-viewer']) {
+      expect((await call(foreign, `/hooks/${token}/events`)).status).toBe(404);
+      expect((await call(foreign, '/hooks/register', { workspaceId: 'ws-a' })).status).toBe(['other-tester', 'other-viewer'].includes(foreign) ? 403 : 404);
+    }
+    expect((await call(actor, `/hooks/${token}/events`)).status).toBe(200);
+    expect((await call(actor, `/hooks/${token}/events`, undefined, 'DELETE')).status).toBe(200);
+  }
 });
 
 it('denies anonymous and viewer execution across every streaming protocol before contacting targets', async () => {

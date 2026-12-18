@@ -285,7 +285,7 @@ export declare class ExecutionAndSyncController {
         closeCode?: number;
     }>;
     parseGrpcProto(rawBody: unknown): import("../engines/protocol-engine/streams.js").GrpcServiceDefinition;
-    invokeGrpc(rawBody: unknown): Promise<{
+    invokeGrpc(rawBody: unknown, response: Response): Promise<{
         grpcStatus: string;
         responseText: string;
         headers: Record<string, string>;

@@ -34,6 +34,14 @@ await new Promise<void>((resolve, reject) => { target.once('error', reject); tar
 const emails = app.get(EmailSandboxService);
 const inbox = await emails.createInbox('audit-a', 'audit-ws-a', 'audit-owner', 'Audit inbox');
 await emails.storeMessage(inbox.id, Buffer.from('From: bot@example.test\r\nTo: fixture@example.test\r\nSubject: Audit captured email\r\nContent-Type: text/html\r\n\r\n<h1>Fixture email</h1><script>window.parent.auditUnsafe=true</script><img src="https://tracking.example.test/pixel"><a href="https://example.test/">Untrusted link</a>'), { envelope: { rcptTo: [{ address: 'fixture@example.test' }] } } as SMTPServerSession);
+const scale = Number(process.env.AUDIT_DATASET_SCALE ?? 0);
+if (!Number.isInteger(scale) || scale < 0 || scale > 20) throw new Error('AUDIT_DATASET_SCALE must be an integer from 0 to 20');
+for (let group = 0; group < scale; group++) {
+  const collectionId = `profile-collection-${group}`;
+  store.sqlite.saveCollection(CollectionSchema.parse({ id: collectionId, workspaceId: 'audit-ws-a', name: `Synthetic collection ${group}` }));
+  for (let index = 0; index < 25; index++) store.sqlite.saveRequest(RequestDefinitionSchema.parse({ id: `profile-request-${group}-${index}`, workspaceId: 'audit-ws-a', collectionId, name: `Synthetic request ${group}/${index}`, urlTemplate: `http://127.0.0.1:${targetPort}/echo?fixture=${'x'.repeat(256)}` }));
+}
+if (scale) for (let index = 0; index < 50; index++) await emails.storeMessage(inbox.id, Buffer.from(`From: bot@example.test\r\nTo: fixture@example.test\r\nSubject: Synthetic profile ${index}\r\n\r\n${'Synthetic fixture only. '.repeat(700)}`), { envelope: { rcptTo: [{ address: 'fixture@example.test' }] } } as SMTPServerSession);
 await app.listen(apiPort, '127.0.0.1'); const smtp = await startSmtpListener(emails);
 console.log(`Disposable audit API ready at http://127.0.0.1:${apiPort}; target at :${targetPort}.`);
 let stopping = false;

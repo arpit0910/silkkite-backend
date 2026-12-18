@@ -898,19 +898,16 @@ describe('Postpecker backend engines & storage', () => {
         expect(oaExport.document.openapi).toBe('3.0.3');
         expect(oaExport.document.paths['/orders/{orderId}']).toBeDefined();
     });
-    it('runs PostgresStorage migrations, multi-tenant isolation, and conflict detection against live PostgreSQL 17 (P1-05)', async () => {
+    it.skipIf(process.env.POSTPECKER_TEST_POSTGRES !== 'true')('runs PostgresStorage migrations, multi-tenant isolation, and conflict detection against live PostgreSQL 17 (P1-05)', async () => {
         const client = new PgWireClient({
             host: '127.0.0.1',
             port: Number(process.env.POSTPECKER_PG_PORT ?? 5435),
             user: 'postpecker',
             database: 'postpecker',
         });
-        try {
-            await client.connect();
-        }
-        catch {
-            return; // skip cleanly if no live test DB is reachable in an isolated sandbox
-        }
+        // Opt in only for a deliberately provisioned disposable PostgreSQL database.
+        // A requested integration must fail if unavailable instead of silently passing.
+        await client.connect();
         try {
             const pg = new PostgresStorage(client);
             await pg.migrate();

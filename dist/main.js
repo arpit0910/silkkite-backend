@@ -10,7 +10,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import express from 'express';
 import { AppModule } from './app.module.js';
 import { EmailSandboxService } from './email/email-sandbox.service.js';
-import { startSmtpListener } from './email/smtp-listener.js';
+import { startOptionalSmtpListener } from './email/smtp-startup.js';
 async function bootstrap() {
     validateProductionSecurityConfig();
     dns.setDefaultResultOrder('ipv4first');
@@ -31,6 +31,14 @@ async function bootstrap() {
     if (!Number.isInteger(proxyHops) || proxyHops < 0 || proxyHops > 5)
         throw new Error('TRUST_PROXY_HOPS must be an integer from 0 to 5.');
     httpAdapter.set('trust proxy', proxyHops);
+    const configuredOrigins = process.env.CORS_ALLOWED_ORIGINS
+        ? process.env.CORS_ALLOWED_ORIGINS.split(',').map(origin => origin.trim()).filter(Boolean)
+        : null;
+    // CORS must cover parser and rate-limit errors, including auth preflights.
+    app.enableCors({
+        origin: configuredOrigins ?? (process.env.NODE_ENV === 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : true),
+        credentials: true,
+    });
     app.use(express.json({ limit: '50mb' }));
     app.use(express.urlencoded({ extended: true, limit: '50mb' }));
     app.setGlobalPrefix('api/v1');
@@ -93,15 +101,6 @@ async function bootstrap() {
             next();
         });
     }
-    const configuredOrigins = process.env.CORS_ALLOWED_ORIGINS
-        ? process.env.CORS_ALLOWED_ORIGINS.split(',')
-            .map((o) => o.trim())
-            .filter(Boolean)
-        : null;
-    app.enableCors({
-        origin: configuredOrigins ?? (process.env.NODE_ENV === 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : true),
-        credentials: true,
-    });
     if (process.env.NODE_ENV !== 'production' || process.env.ENABLE_SWAGGER === 'true') {
         const swaggerConfig = new DocumentBuilder()
             .setTitle('Postpecker Control Plane API')
@@ -114,11 +113,13 @@ async function bootstrap() {
     }
     const port = process.env.PORT || 4000;
     await app.listen(port);
-    console.log(`Postpecker backend listening on http://localhost:${port}/api/v1`);
-    const smtp = await startSmtpListener(app.get(EmailSandboxService));
-    const closeSmtp = () => smtp.close();
-    process.once('SIGTERM', closeSmtp);
-    process.once('SIGINT', closeSmtp);
+    console.log(`Postpecker backend listening on ${await app.getUrl()}/api/v1`);
+    const smtp = await startOptionalSmtpListener(app.get(EmailSandboxService));
+    if (smtp) {
+        const closeSmtp = () => smtp.close();
+        process.once('SIGTERM', closeSmtp);
+        process.once('SIGINT', closeSmtp);
+    }
 }
 bootstrap().catch((err) => {
     console.error('Failed to start Postpecker backend:', err);
