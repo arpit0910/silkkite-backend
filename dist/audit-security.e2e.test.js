@@ -1,0 +1,86 @@
+import 'reflect-metadata';
+import http from 'node:http';
+import { NestFactory } from '@nestjs/core';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { AppModule } from './app.module.js';
+import { ControlPlaneStore } from './storage/control-plane-store.js';
+import { WorkspaceSchema } from './contracts/index.js';
+import { signSessionToken } from './auth/session.js';
+let api, sink, close, server;
+let received = 0;
+let headers = {};
+const tokens = {};
+const call = (actor, path, body, method = body === undefined ? 'GET' : 'POST') => fetch(api + path, {
+    method, headers: { 'Content-Type': 'application/json', ...(tokens[actor] ? { Authorization: `Bearer ${tokens[actor]}` } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+});
+beforeAll(async () => {
+    for (const [key, value] of Object.entries({ NODE_ENV: 'test', SQLITE_DB_PATH: ':memory:', BACKUP_ENABLED: 'false', MONITOR_SCHEDULER_ENABLED: 'false', REQUIRE_AUTH: 'true', AUTH_MODE: 'dev-oidc', ALLOW_LOCALHOST_EXECUTION: 'true', REMOTE_RUNNER_ALLOW_PRIVATE_CIDRS: 'false' }))
+        vi.stubEnv(key, value);
+    const app = await NestFactory.create(AppModule, { logger: false });
+    app.setGlobalPrefix('api/v1');
+    await app.listen(0, '127.0.0.1');
+    close = () => app.close();
+    api = `${await app.getUrl()}/api/v1`;
+    const store = app.get(ControlPlaneStore);
+    for (const [name, org, role] of [['owner', 'a', 'OWNER'], ['other', 'b', 'OWNER'], ['viewer', 'a', 'VIEWER'], ['tester', 'a', 'TESTER']]) {
+        const user = { userId: name, email: `${name}@audit.test`, displayName: name, organisationId: org, role };
+        store.ensureOrg({ id: org, name: org, slug: org, createdAt: new Date().toISOString() }, user);
+        tokens[name] = signSessionToken(user);
+    }
+    for (const org of ['a', 'b'])
+        store.sqlite.upsertWorkspace(WorkspaceSchema.parse({ id: `ws-${org}`, organisationId: org, projectId: org, name: org }));
+    server = http.createServer((req, res) => {
+        received++;
+        headers = req.headers;
+        if (req.url === '/redirect') {
+            res.writeHead(307, { Location: sink + '/private' });
+            res.end();
+            return;
+        }
+        req.resume();
+        req.on('end', () => { res.end(req.url === '/large' ? 'x'.repeat(100_000) : 'fixture reply'); });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    sink = `http://127.0.0.1:${server.address().port}`;
+});
+afterAll(async () => { await close?.(); if (server)
+    await new Promise(resolve => server.close(() => resolve())); vi.unstubAllEnvs(); });
+it('does not expose an unregistered globally named capture to another organisation', async () => {
+    await call('', '/hooks/legacy-shared-token', { secret: 'synthetic-only' });
+    expect((await call('other', '/hooks/legacy-shared-token/events')).status).toBe(404);
+});
+it('requires tester permission before gRPC can invoke a target', async () => {
+    expect((await call('viewer', '/protocols/grpc/invoke', { url: sink, service: 'Fixture', method: 'Read', payload: '{}' })).status).toBe(403);
+});
+it('creates owned captures, isolates every action and limits credential forwarding and redirects', async () => {
+    expect((await call('viewer', '/hooks/register', { workspaceId: 'ws-a' })).status).toBe(403);
+    expect((await call('other', '/hooks/register', { workspaceId: 'ws-a' })).status).toBe(404);
+    const created = await call('owner', '/hooks/register', { workspaceId: 'ws-a' });
+    expect(created.status).toBe(201);
+    const { token } = await created.json();
+    expect(token.length).toBeGreaterThanOrEqual(32);
+    const captured = await fetch(`${api}/hooks/${token}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer captured-secret', Cookie: 'private=cookie', 'X-Api-Key': 'captured-key' }, body: '{"event":"fixture"}' });
+    expect(captured.status).toBe(200);
+    const events = await (await call('owner', `/hooks/${token}/events`)).json();
+    expect(events.items).toHaveLength(1);
+    const eventId = events.items[0].id;
+    for (const [path, body, method] of [[`/hooks/${token}/events`, undefined, 'GET'], [`/hooks/${token}/events`, undefined, 'DELETE'], [`/hooks/${token}/replay`, { eventId, targetUrl: sink }, 'POST']])
+        expect((await call('other', path, body, method)).status).toBe(404);
+    expect((await call('viewer', `/hooks/${token}/replay`, { eventId, targetUrl: sink })).status).toBe(403);
+    const replay = await call('tester', `/hooks/${token}/replay`, { eventId, targetUrl: sink });
+    expect(replay.status).toBe(201);
+    expect(headers.authorization).toBeUndefined();
+    expect(headers.cookie).toBeUndefined();
+    expect(headers['x-api-key']).toBeUndefined();
+    const before = received;
+    const redirected = await call('tester', `/hooks/${token}/replay`, { eventId, targetUrl: sink + '/redirect' });
+    expect(redirected.status).toBe(201);
+    expect(received).toBe(before + 1);
+    expect((await redirected.json()).statusCode).toBe(307);
+    const large = await (await call('tester', `/hooks/${token}/replay`, { eventId, targetUrl: sink + '/large' })).json();
+    expect(large.responseText.length).toBeLessThanOrEqual(2000);
+    expect((await call('viewer', `/hooks/${token}/events`, undefined, 'DELETE')).status).toBe(403);
+    expect((await call('owner', `/hooks/${token}/events`, undefined, 'DELETE')).status).toBe(200);
+});
+//# sourceMappingURL=audit-security.e2e.test.js.map

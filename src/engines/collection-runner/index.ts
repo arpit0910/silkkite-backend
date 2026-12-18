@@ -278,7 +278,7 @@ export async function runLoadTest(params: {
   const iters = Math.min(Math.max(1, params.iterationsPerVu), 100);
   const thinkTimeMs = profile === 'burst-spam' ? 0 : Math.min(Math.max(0, params.thinkTimeMs ?? 0), 10_000);
   const maxRequests =
-    params.maxRequests !== undefined ? Math.min(Math.max(1, params.maxRequests), 5000) : undefined;
+    Math.min(Math.max(1, params.maxRequests ?? 5000), 5000);
   const startMs = performance.now();
   const latencies: number[] = [];
   const statusBreakdown: Record<string, number> = {};

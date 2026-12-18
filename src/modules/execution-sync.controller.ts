@@ -1,3 +1,4 @@
+import { WebhookCaptures } from '../services/webhook-capture.js';
 import { ConflictException } from '@nestjs/common';
 import { HttpMonitorSchema } from '../services/http-monitor.js';
 import { runNegativeChecks } from '../engines/security/negative-tests.js';
@@ -16,6 +17,7 @@ import {
   Controller,
   Delete,
   ForbiddenException,
+  HttpException,
   Get,
   Inject,
   NotFoundException,
@@ -103,17 +105,15 @@ const RunCollectionSchema = z.object({
 @Controller()
 export class ExecutionAndSyncController {
   private readonly activeControllers = new Map<string, { controller: AbortController; organisationId: string }>();
-  private readonly webhookEvents = new Map<
-    string,
-    Array<{ id: string; method: string; headers: Record<string, string>; query: Record<string, unknown>; body: string; receivedAt: string }>
-  >();
+  private readonly activeLoadTests = new Map<string, number>();
+  private readonly webhookCaptures: WebhookCaptures;
   private readonly mockLogs = new Map<
     string,
     Array<{ id: string; method: string; path: string; statusCode: number; stateful: boolean; timestamp: string }>
   >();
   private readonly statefulMockStore = new Map<string, Array<Record<string, unknown>>>();
 
-  constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore, @Inject(MonitorService) private readonly monitors: MonitorService) { }
+  constructor(@Inject(ControlPlaneStore) private readonly store: ControlPlaneStore, @Inject(MonitorService) private readonly monitors: MonitorService) { this.webhookCaptures = new WebhookCaptures(store); }
 
   @Post('runs/execute')
   @RequireRole('TESTER')
@@ -375,6 +375,10 @@ export class ExecutionAndSyncController {
     if (!ws) throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
 
     const requests = this.store.sqlite.listRequests(collectionId).sort((a, b) => a.sortOrder - b.sortOrder);
+    const organisationId = req.authUser.organisationId;
+    const active = [...this.activeLoadTests.values()].reduce((sum, count) => sum + count, 0);
+    if (active >= 4 || (this.activeLoadTests.get(organisationId) ?? 0) >= 1) throw new HttpException({ code: 'LOAD_CAPACITY_REACHED', message: 'Load-test capacity reached. Wait for the active run to finish or cancel it before retrying.' }, 429);
+    this.activeLoadTests.set(organisationId, (this.activeLoadTests.get(organisationId) ?? 0) + 1);
     const controller = new AbortController();
     const onClose = () => {
       if (!response.writableEnded) controller.abort();
@@ -457,6 +461,8 @@ export class ExecutionAndSyncController {
       });
     } finally {
       response.off('close', onClose);
+      const remaining = (this.activeLoadTests.get(organisationId) ?? 1) - 1;
+      if (remaining) this.activeLoadTests.set(organisationId, remaining); else this.activeLoadTests.delete(organisationId);
     }
   }
 
@@ -1031,6 +1037,7 @@ export class ExecutionAndSyncController {
   }
 
   @Post('protocols/grpc/invoke')
+  @RequireRole('TESTER')
   async invokeGrpc(@Body() rawBody: unknown) {
     const input = z
       .object({
@@ -1064,67 +1071,44 @@ export class ExecutionAndSyncController {
     return { items: this.mockLogs.get(ws.id) ?? [] };
   }
 
+  @Post('hooks/register')
+  @RequireRole('EDITOR')
+  registerWebhook(@Req() req: AuthedRequest, @Body() rawBody: unknown) {
+    const body = z.object({ workspaceId: z.string().min(1) }).parse(rawBody);
+    return this.webhookCaptures.create(req.authUser.organisationId, body.workspaceId);
+  }
+
   @All('hooks/:token')
   @Public()
   captureWebhook(@Param('token') token: string, @Req() req: Request) {
-    const list = this.webhookEvents.get(token) ?? [];
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      headers[k] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
-    }
-    const body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}, null, 2);
-    const event = {
-      id: newId('whk'),
-      method: req.method,
-      headers,
-      query: req.query as Record<string, unknown>,
-      body,
-      receivedAt: new Date().toISOString(),
-    };
-    list.unshift(event);
-    this.webhookEvents.set(token, list.slice(0, 100));
-    return { received: true, token, eventId: event.id };
+    return this.webhookCaptures.capture(token, req);
   }
 
   @Get('hooks/:token/events')
-  listWebhookEvents(@Param('token') token: string) {
-    return { items: this.webhookEvents.get(token) ?? [] };
+  listWebhookEvents(@Req() req: AuthedRequest, @Param('token') token: string) {
+    return this.webhookCaptures.events(token, req.authUser.organisationId);
   }
 
   @Delete('hooks/:token/events')
-  clearWebhookEvents(@Param('token') token: string) {
-    this.webhookEvents.delete(token);
-    return { cleared: true, token };
+  @RequireRole('EDITOR')
+  clearWebhookEvents(@Req() req: AuthedRequest, @Param('token') token: string) {
+    return this.webhookCaptures.clear(token, req.authUser.organisationId);
   }
 
   @Post('hooks/:token/replay')
-  async replayWebhookEvent(@Param('token') token: string, @Body() rawBody: unknown) {
-    const body = z
-      .object({
-        eventId: z.string().min(1),
-        targetUrl: z.string().url(),
-      })
-      .parse(rawBody);
-    const events = this.webhookEvents.get(token) ?? [];
-    const ev = events.find((e) => e.id === body.eventId);
-    if (!ev) throw new NotFoundException({ code: 'WEBHOOK_EVENT_NOT_FOUND', message: 'Webhook event not found' });
-    await validateExecutionTarget(new URL(body.targetUrl));
-    const forwardHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(ev.headers)) {
-      if (['host', 'content-length', 'connection'].includes(k.toLowerCase())) continue;
-      forwardHeaders[k] = v;
-    }
-    const start = Date.now();
-    const res = await fetch(body.targetUrl, {
-      method: ev.method,
-      headers: forwardHeaders,
-      body: ['GET', 'HEAD'].includes(ev.method.toUpperCase()) ? undefined : ev.body,
-    });
-    return {
-      statusCode: res.status,
-      durationMs: Date.now() - start,
-      responseText: (await res.text()).slice(0, 2000),
-    };
+  @RequireRole('TESTER')
+  async replayWebhookEvent(@Req() req: AuthedRequest, @Param('token') token: string, @Body() rawBody: unknown) {
+    const body = z.object({ eventId: z.string().min(1), targetUrl: z.string().url() }).parse(rawBody);
+    const event = this.webhookCaptures.event(token, req.authUser.organisationId, body.eventId);
+    const headers = Object.entries(event.headers).filter(([key]) => ['content-type', 'accept'].includes(key.toLowerCase()))
+      .map(([key, value], index) => ({ id: String(index), key, value, enabled: true }));
+    const started = performance.now();
+    const result = await prepareAndExecuteHttpRequest({ runId: newId('replay'), executionMode: 'backend-runner', signal: AbortSignal.timeout(10_000), allowUrlHost: validateExecutionTarget,
+      request: RequestDefinitionSchema.parse({ id: newId('hook'), workspaceId: 'webhook-replay', collectionId: null, name: 'Webhook replay', method: event.method, urlTemplate: body.targetUrl,
+        headers, auth: { type: 'none' }, body: ['GET', 'HEAD'].includes(event.method) ? { mode: 'none' } : { mode: 'raw', raw: event.body, language: 'text' },
+        settings: { timeoutMs: 10_000, followRedirects: false, maxResponseBytes: 65_536, sendCookies: false, storeCookies: false, verifyTls: true } }) });
+    if (result.error) throw new BadRequestException({ code: 'WEBHOOK_REPLAY_FAILED', message: 'Webhook replay failed. Check the target and network policy.' });
+    return { statusCode: result.statusCode, durationMs: Math.round(performance.now() - started), responseText: (result.bodyText ?? '').slice(0, 2000) };
   }
 
   private readonly mockChaosByWorkspace = new Map<

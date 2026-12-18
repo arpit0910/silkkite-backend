@@ -47,12 +47,13 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       const workspace = this.store.sqlite.listWorkspaces().find(item => item.id === monitor.workspaceId);
       const target = this.store.sqlite.getHttpMonitor(id);
       const collection = target ? null : this.store.sqlite.getCollection(monitor.collectionId);
-      if (!workspace || (!target && (!collection || collection.workspaceId !== workspace.id))) throw new Error('Monitor target unavailable');
-      const environment = this.store.sqlite.listEnvironments(workspace.id).find(item => item.isActive);
+      const targetAvailable = Boolean(workspace && (target || collection?.workspaceId === workspace.id));
+      const environment = workspace ? this.store.sqlite.listEnvironments(workspace.id).find(item => item.isActive) : undefined;
       const state = this.store.sqlite.getMonitorPolicy(id), requests = collection ? this.store.sqlite.listRequests(collection.id) : [];
       let reason: string | null = null, statusCode: number | null = null;
       let summary: CollectionRunSummary;
       try {
+        if (!workspace || !targetAvailable) throw new Error('Monitor target unavailable');
         if (target) { const result = await runHttpMonitor(id, workspace.id, target, controller.signal); summary = result.summary; reason = result.reason; statusCode = result.statusCode; }
         else {
         summary = state.policy.runnerId ? await runRemoteMonitor(this.store.sqlite, workspace.id, collection!.id, requests.map(request => request.id), state.policy, controller.signal) : await runCollection({ secretRuntime: () => createManagedSecretProvider(this.store.sqlite, workspace.id, ''), runId: newId('mrun'), requests,
@@ -61,7 +62,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           signal: controller.signal, allowUrlHost: validateExecutionTarget });
         }
       } catch {
-        reason = 'The check could not complete. Check the target and network policy.';
+        reason = targetAvailable ? 'The check could not complete. Check the target and network policy.' : 'The monitor target is no longer available. Replace or remove this monitor.';
         const now = new Date().toISOString();
         summary = { runId: newId('mrun'), status: 'failed', totalIterations: 1, totalRequests: requests.length, passedRequests: 0, failedRequests: Math.max(1, requests.length), totalAssertions: 0, passedAssertions: 0, failedAssertions: 0, items: [], startedAt: now, finishedAt: now };
       }
@@ -72,7 +73,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
       const deliveries: boolean[] = [];
       if (decision.maintenance) alertStatus = 'maintenance';
       else if (decision.event) {
-        if (monitor.alertWebhookUrl) {
+        if (monitor.alertWebhookUrl && workspace) {
         try {
           const payload = JSON.stringify({ text: `SilkKite monitor ${decision.event === 'recovery' ? 'recovered' : 'failed'}.`, monitorId: id,
             event: decision.event, status, consecutiveFailures: decision.failures, failedRequests: Math.max(summary.failedRequests, implicitFailures), failedAssertions: summary.failedAssertions });
@@ -85,7 +86,7 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
           deliveries.push(delivered); alertStatus = delivered ? `delivered${decision.event === 'recovery' ? ' (recovery)' : ''}` : `failed (HTTP ${response.statusCode ?? 'no response'})`;
         } catch { deliveries.push(false); alertStatus = 'webhook failed'; }
         }
-        if (monitor.notifyEmail) { const eligible = this.store.sqlite.listOrgMembers().some(member => member.organisationId === workspace.organisationId && member.email.toLowerCase() === monitor.notifyEmail!.toLowerCase()); const delivered = eligible && await sendMonitorEmail(monitor.notifyEmail, monitor.name, decision.event === 'recovery'); deliveries.push(delivered); alertStatus = [alertStatus, delivered ? 'email delivered' : 'email failed (check SMTP configuration)'].filter(Boolean).join(' · '); }
+        if (monitor.notifyEmail) { const eligible = Boolean(workspace && this.store.sqlite.listOrgMembers().some(member => member.organisationId === workspace.organisationId && member.email.toLowerCase() === monitor.notifyEmail!.toLowerCase())); const delivered = eligible && await sendMonitorEmail(monitor.notifyEmail, monitor.name, decision.event === 'recovery'); deliveries.push(delivered); alertStatus = [alertStatus, delivered ? 'email delivered' : 'email failed (check SMTP configuration)'].filter(Boolean).join(' · '); }
         alertDispatched = deliveries.length > 0 && deliveries.every(Boolean);
         if (!deliveries.length) alertStatus = 'No notification channel configured';
       } else if (status === 'failed') alertStatus = decision.failures < state.policy.failureThreshold ? 'awaiting confirmation' : 'grouped';

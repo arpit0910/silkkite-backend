@@ -1,4 +1,10 @@
 import http2 from 'node:http2';
+import { Agent, fetch, WebSocket } from 'undici';
+import { executionLookup, validateExecutionTarget } from '../request-engine/egress.js';
+const MAX_STREAM_BYTES = 2_097_152;
+function streamAgent(policy) {
+    return new Agent({ webSocket: { maxPayloadSize: MAX_STREAM_BYTES, maxFragments: 1000 }, connect: policy === validateExecutionTarget ? { lookup: executionLookup } : {} });
+}
 export async function inspectSseStream(params) {
     const target = new URL(params.url);
     if (params.allowUrlHost)
@@ -7,10 +13,13 @@ export async function inspectSseStream(params) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), params.timeoutMs ?? 5000);
     const signal = AbortSignal.any([params.signal ?? new AbortController().signal, controller.signal]);
+    const dispatcher = streamAgent(params.allowUrlHost);
     try {
         const res = await fetch(target.toString(), {
             headers: { Accept: 'text/event-stream', ...(params.headers ?? {}) },
             signal,
+            dispatcher,
+            redirect: 'manual',
         });
         const events = [];
         let truncated = false;
@@ -19,10 +28,16 @@ export async function inspectSseStream(params) {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let bytes = 0;
         while (true) {
             const { value, done } = await reader.read();
             if (done)
                 break;
+            bytes += value.byteLength;
+            if (bytes > MAX_STREAM_BYTES) {
+                await reader.cancel();
+                return { statusCode: res.status, events, truncated: true };
+            }
             buffer += decoder.decode(value, { stream: true });
             const blocks = buffer.split(/\r?\n\r?\n/);
             buffer = blocks.pop() ?? '';
@@ -52,6 +67,8 @@ export async function inspectSseStream(params) {
     }
     finally {
         clearTimeout(timeout);
+        controller.abort();
+        await dispatcher.close();
     }
 }
 export async function inspectWebSocket(params) {
@@ -66,9 +83,12 @@ export async function inspectWebSocket(params) {
     const maxMessages = Math.min(params.maxMessages ?? 50, 200);
     const timeoutMs = params.timeoutMs ?? 3000;
     const records = [];
+    const dispatcher = streamAgent(params.allowUrlHost);
     return new Promise((resolve, reject) => {
-        const ws = new WebSocket(target.toString());
+        const ws = new WebSocket(target.toString(), { dispatcher });
         let settled = false;
+        let connected = false;
+        let bytes = 0;
         const finish = (closeCode) => {
             if (settled)
                 return;
@@ -83,18 +103,35 @@ export async function inspectWebSocket(params) {
             catch {
                 // ignore close errors
             }
-            resolve({ connected: true, messages: records, closeCode });
+            void dispatcher.destroy();
+            resolve({ connected, messages: records, closeCode });
         };
         const onAbort = () => finish();
         params.signal?.addEventListener('abort', onAbort, { once: true });
         const timer = setTimeout(() => finish(), timeoutMs);
+        if (params.signal?.aborted) {
+            finish();
+            return;
+        }
         ws.addEventListener('open', () => {
+            connected = true;
             for (const msg of params.messages ?? []) {
+                bytes += Buffer.byteLength(msg);
+                if (bytes > MAX_STREAM_BYTES) {
+                    finish(1009);
+                    return;
+                }
                 ws.send(msg);
                 records.push({ direction: 'sent', data: msg, timestamp: new Date().toISOString() });
             }
         });
         ws.addEventListener('message', (ev) => {
+            const size = typeof ev.data === 'string' ? Buffer.byteLength(ev.data) : ev.data instanceof ArrayBuffer ? ev.data.byteLength : ev.data.size;
+            bytes += size;
+            if (bytes > MAX_STREAM_BYTES) {
+                finish(1009);
+                return;
+            }
             records.push({
                 direction: 'received',
                 data: typeof ev.data === 'string' ? ev.data : String(ev.data),
@@ -111,7 +148,9 @@ export async function inspectWebSocket(params) {
             settled = true;
             if (timer)
                 clearTimeout(timer);
-            reject(new Error(`WebSocket connection failed to ${target.toString()}`));
+            params.signal?.removeEventListener('abort', onAbort);
+            void dispatcher.destroy();
+            reject(new Error('WebSocket connection failed'));
         });
     });
 }
@@ -147,15 +186,17 @@ export async function invokeGrpcUnary(params) {
         await params.allowUrlHost(target);
     const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 5000, 200), 15000);
     const bodyBytes = Buffer.from(params.payload, 'utf8');
+    if (bodyBytes.length > MAX_STREAM_BYTES)
+        throw new Error('gRPC payload exceeds the 2 MB limit');
     const frame = Buffer.alloc(5 + bodyBytes.length);
     frame.writeUInt8(0, 0);
     frame.writeUInt32BE(bodyBytes.length, 1);
     bodyBytes.copy(frame, 5);
     const path = `/${params.service}/${params.method}`;
     return await new Promise((resolve, reject) => {
-        const client = http2.connect(target.origin);
+        const client = http2.connect(target.origin, params.allowUrlHost === validateExecutionTarget ? { lookup: executionLookup } : {});
         const timer = setTimeout(() => {
-            client.close();
+            client.destroy();
             reject(new Error(`gRPC request timed out after ${timeoutMs}ms`));
         }, timeoutMs);
         client.on('error', (err) => {
@@ -170,6 +211,7 @@ export async function invokeGrpcUnary(params) {
             te: 'trailers',
         });
         const chunks = [];
+        let bytes = 0;
         const resHeaders = {};
         let grpcStatus = '0';
         req.on('response', (headers) => {
@@ -186,7 +228,16 @@ export async function invokeGrpcUnary(params) {
                 grpcStatus = String(trailers['grpc-status']);
             }
         });
-        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('data', (chunk) => {
+            bytes += chunk.byteLength;
+            if (bytes > MAX_STREAM_BYTES) {
+                clearTimeout(timer);
+                client.destroy();
+                reject(new Error('gRPC response exceeds the 2 MB limit'));
+                return;
+            }
+            chunks.push(chunk);
+        });
         req.on('end', () => {
             clearTimeout(timer);
             client.close();

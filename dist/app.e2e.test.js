@@ -973,13 +973,14 @@ describe('Postpecker Backend E2E (vertical slice, tenant isolation, SSRF & sync 
         });
         expect(exDeleted.status).toBe(200);
         // P7-05: Webhook catcher
-        const hookPost = await fetch(`${apiBaseUrl}/hooks/e2e-hook-1`, {
+        const hook = await fetch(`${apiBaseUrl}/hooks/register`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user1.accessToken}` }, body: JSON.stringify({ workspaceId: ws1.items[0].id }) }).then(r => r.json());
+        const hookPost = await fetch(`${apiBaseUrl}/hooks/${hook.token}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ event: 'order.paid' }),
         });
         expect(hookPost.status).toBe(200);
-        const hookEvents = await fetch(`${apiBaseUrl}/hooks/e2e-hook-1/events`, {
+        const hookEvents = await fetch(`${apiBaseUrl}/hooks/${hook.token}/events`, {
             headers: { Authorization: `Bearer ${user1.accessToken}` },
         }).then((r) => r.json());
         expect(hookEvents.items[0]?.method).toBe('POST');

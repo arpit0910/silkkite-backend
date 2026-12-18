@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { parseComparableJson } from './json-comparison.js';
 import { z } from 'zod';
 import { RequestDefinitionSchema } from '../contracts/index.js';
 import { prepareAndExecuteHttpRequest } from '../engines/request-engine/index.js';
@@ -37,11 +38,11 @@ export function evaluateHttpMonitor(config: HttpMonitor, result: { statusCode: n
   if (config.expectedHeader && !result.headers.some(h => h.name.toLowerCase() === config.expectedHeader.toLowerCase() && h.value === config.expectedHeaderValue)) failures.push('Expected response header did not match.');
   if (config.jsonPointer) {
     try {
-      let value: unknown = JSON.parse(result.bodyText);
+      let value: unknown = parseComparableJson(result.bodyText);
       for (const segment of config.jsonPointer.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'))) {
-        value = value !== null && typeof value === 'object' && Object.hasOwn(value, segment) ? (value as Record<string, unknown>)[segment] : undefined;
+        value = value !== null && typeof value === 'object' && (Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype) && Object.hasOwn(value, segment) ? (value as Record<string, unknown>)[segment] : undefined;
       }
-      if (!isDeepStrictEqual(value, JSON.parse(config.expectedJson))) failures.push('JSON value did not match.');
+      if (!isDeepStrictEqual(value, parseComparableJson(config.expectedJson))) failures.push('JSON value did not match.');
     } catch { failures.push('Response is not valid JSON.'); }
   }
   return failures;

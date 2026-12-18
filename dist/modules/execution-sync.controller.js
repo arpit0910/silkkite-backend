@@ -10,6 +10,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var __param = (this && this.__param) || function (paramIndex, decorator) {
     return function (target, key) { decorator(target, key, paramIndex); }
 };
+import { WebhookCaptures } from '../services/webhook-capture.js';
 import { ConflictException } from '@nestjs/common';
 import { HttpMonitorSchema } from '../services/http-monitor.js';
 import { runNegativeChecks } from '../engines/security/negative-tests.js';
@@ -21,7 +22,7 @@ import { allocateLoadWorkers, aggregateLoadResults, validateWorkerResult } from 
 import { validateExecutionTarget } from '../engines/request-engine/egress.js';
 import { MonitorService } from '../services/monitor.service.js';
 import { applyImportSetup, ImportSetupSchema } from '../engines/import-export/setup.js';
-import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
+import { All, BadRequestException, Body, Controller, Delete, ForbiddenException, HttpException, Get, Inject, NotFoundException, Param, Patch, Post, Query, Req, Res, UnauthorizedException, } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { Public, RequireRole } from '../auth/auth.guard.js';
@@ -67,12 +68,14 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
     store;
     monitors;
     activeControllers = new Map();
-    webhookEvents = new Map();
+    activeLoadTests = new Map();
+    webhookCaptures;
     mockLogs = new Map();
     statefulMockStore = new Map();
     constructor(store, monitors) {
         this.store = store;
         this.monitors = monitors;
+        this.webhookCaptures = new WebhookCaptures(store);
     }
     async executeRequest(req, rawBody, response) {
         const payload = ExecuteRequestPayloadSchema.parse(rawBody);
@@ -328,6 +331,11 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         if (!ws)
             throw new NotFoundException({ code: 'COLLECTION_NOT_FOUND', message: 'Collection not found' });
         const requests = this.store.sqlite.listRequests(collectionId).sort((a, b) => a.sortOrder - b.sortOrder);
+        const organisationId = req.authUser.organisationId;
+        const active = [...this.activeLoadTests.values()].reduce((sum, count) => sum + count, 0);
+        if (active >= 4 || (this.activeLoadTests.get(organisationId) ?? 0) >= 1)
+            throw new HttpException({ code: 'LOAD_CAPACITY_REACHED', message: 'Load-test capacity reached. Wait for the active run to finish or cancel it before retrying.' }, 429);
+        this.activeLoadTests.set(organisationId, (this.activeLoadTests.get(organisationId) ?? 0) + 1);
         const controller = new AbortController();
         const onClose = () => {
             if (!response.writableEnded)
@@ -425,6 +433,11 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
         }
         finally {
             response.off('close', onClose);
+            const remaining = (this.activeLoadTests.get(organisationId) ?? 1) - 1;
+            if (remaining)
+                this.activeLoadTests.set(organisationId, remaining);
+            else
+                this.activeLoadTests.delete(organisationId);
         }
     }
     scanSecrets(req, collectionId) {
@@ -989,61 +1002,32 @@ let ExecutionAndSyncController = class ExecutionAndSyncController {
             throw new NotFoundException({ code: 'WORKSPACE_NOT_FOUND', message: 'Workspace not found' });
         return { items: this.mockLogs.get(ws.id) ?? [] };
     }
+    registerWebhook(req, rawBody) {
+        const body = z.object({ workspaceId: z.string().min(1) }).parse(rawBody);
+        return this.webhookCaptures.create(req.authUser.organisationId, body.workspaceId);
+    }
     captureWebhook(token, req) {
-        const list = this.webhookEvents.get(token) ?? [];
-        const headers = {};
-        for (const [k, v] of Object.entries(req.headers)) {
-            headers[k] = Array.isArray(v) ? v.join(', ') : String(v ?? '');
-        }
-        const body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}, null, 2);
-        const event = {
-            id: newId('whk'),
-            method: req.method,
-            headers,
-            query: req.query,
-            body,
-            receivedAt: new Date().toISOString(),
-        };
-        list.unshift(event);
-        this.webhookEvents.set(token, list.slice(0, 100));
-        return { received: true, token, eventId: event.id };
+        return this.webhookCaptures.capture(token, req);
     }
-    listWebhookEvents(token) {
-        return { items: this.webhookEvents.get(token) ?? [] };
+    listWebhookEvents(req, token) {
+        return this.webhookCaptures.events(token, req.authUser.organisationId);
     }
-    clearWebhookEvents(token) {
-        this.webhookEvents.delete(token);
-        return { cleared: true, token };
+    clearWebhookEvents(req, token) {
+        return this.webhookCaptures.clear(token, req.authUser.organisationId);
     }
-    async replayWebhookEvent(token, rawBody) {
-        const body = z
-            .object({
-            eventId: z.string().min(1),
-            targetUrl: z.string().url(),
-        })
-            .parse(rawBody);
-        const events = this.webhookEvents.get(token) ?? [];
-        const ev = events.find((e) => e.id === body.eventId);
-        if (!ev)
-            throw new NotFoundException({ code: 'WEBHOOK_EVENT_NOT_FOUND', message: 'Webhook event not found' });
-        await validateExecutionTarget(new URL(body.targetUrl));
-        const forwardHeaders = {};
-        for (const [k, v] of Object.entries(ev.headers)) {
-            if (['host', 'content-length', 'connection'].includes(k.toLowerCase()))
-                continue;
-            forwardHeaders[k] = v;
-        }
-        const start = Date.now();
-        const res = await fetch(body.targetUrl, {
-            method: ev.method,
-            headers: forwardHeaders,
-            body: ['GET', 'HEAD'].includes(ev.method.toUpperCase()) ? undefined : ev.body,
-        });
-        return {
-            statusCode: res.status,
-            durationMs: Date.now() - start,
-            responseText: (await res.text()).slice(0, 2000),
-        };
+    async replayWebhookEvent(req, token, rawBody) {
+        const body = z.object({ eventId: z.string().min(1), targetUrl: z.string().url() }).parse(rawBody);
+        const event = this.webhookCaptures.event(token, req.authUser.organisationId, body.eventId);
+        const headers = Object.entries(event.headers).filter(([key]) => ['content-type', 'accept'].includes(key.toLowerCase()))
+            .map(([key, value], index) => ({ id: String(index), key, value, enabled: true }));
+        const started = performance.now();
+        const result = await prepareAndExecuteHttpRequest({ runId: newId('replay'), executionMode: 'backend-runner', signal: AbortSignal.timeout(10_000), allowUrlHost: validateExecutionTarget,
+            request: RequestDefinitionSchema.parse({ id: newId('hook'), workspaceId: 'webhook-replay', collectionId: null, name: 'Webhook replay', method: event.method, urlTemplate: body.targetUrl,
+                headers, auth: { type: 'none' }, body: ['GET', 'HEAD'].includes(event.method) ? { mode: 'none' } : { mode: 'raw', raw: event.body, language: 'text' },
+                settings: { timeoutMs: 10_000, followRedirects: false, maxResponseBytes: 65_536, sendCookies: false, storeCookies: false, verifyTls: true } }) });
+        if (result.error)
+            throw new BadRequestException({ code: 'WEBHOOK_REPLAY_FAILED', message: 'Webhook replay failed. Check the target and network policy.' });
+        return { statusCode: result.statusCode, durationMs: Math.round(performance.now() - started), responseText: (result.bodyText ?? '').slice(0, 2000) };
     }
     mockChaosByWorkspace = new Map();
     getMockChaos(workspaceId = 'ws-default') {
@@ -1885,6 +1869,7 @@ __decorate([
 ], ExecutionAndSyncController.prototype, "parseGrpcProto", null);
 __decorate([
     Post('protocols/grpc/invoke'),
+    RequireRole('TESTER'),
     __param(0, Body()),
     __metadata("design:type", Function),
     __metadata("design:paramtypes", [Object]),
@@ -1899,6 +1884,15 @@ __decorate([
     __metadata("design:returntype", void 0)
 ], ExecutionAndSyncController.prototype, "listMockLogs", null);
 __decorate([
+    Post('hooks/register'),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Body()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object]),
+    __metadata("design:returntype", void 0)
+], ExecutionAndSyncController.prototype, "registerWebhook", null);
+__decorate([
     All('hooks/:token'),
     Public(),
     __param(0, Param('token')),
@@ -1909,24 +1903,29 @@ __decorate([
 ], ExecutionAndSyncController.prototype, "captureWebhook", null);
 __decorate([
     Get('hooks/:token/events'),
-    __param(0, Param('token')),
+    __param(0, Req()),
+    __param(1, Param('token')),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String]),
+    __metadata("design:paramtypes", [Object, String]),
     __metadata("design:returntype", void 0)
 ], ExecutionAndSyncController.prototype, "listWebhookEvents", null);
 __decorate([
     Delete('hooks/:token/events'),
-    __param(0, Param('token')),
+    RequireRole('EDITOR'),
+    __param(0, Req()),
+    __param(1, Param('token')),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String]),
+    __metadata("design:paramtypes", [Object, String]),
     __metadata("design:returntype", void 0)
 ], ExecutionAndSyncController.prototype, "clearWebhookEvents", null);
 __decorate([
     Post('hooks/:token/replay'),
-    __param(0, Param('token')),
-    __param(1, Body()),
+    RequireRole('TESTER'),
+    __param(0, Req()),
+    __param(1, Param('token')),
+    __param(2, Body()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", Promise)
 ], ExecutionAndSyncController.prototype, "replayWebhookEvent", null);
 __decorate([

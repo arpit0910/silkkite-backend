@@ -29,6 +29,20 @@ function fixture() {
 }
 const sample = (virtualUsers: number, values: number[]): runs.LoadTestSummary => ({ runId: 'test', virtualUsers, profile: 'steady', totalRequests: values.length, passedRequests: values.length, failedRequests: 0, rateLimitedCount: 0, statusBreakdown: { '200': values.length }, durationMs: 20, rps: 100, latencyMs: { min: 1, max: 1, avg: 1, p50: 1, p95: 1, p99: 1 }, latencySamplesMs: values, slaPassed: true, slaFailures: [] });
 
+it('limits overlapping load jobs by organisation and releases capacity after completion and failure', async () => {
+  const { execution, a } = fixture();
+  let finish!: (value: runs.LoadTestSummary) => void;
+  const run = vi.spyOn(runs, 'runLoadTest').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const response = () => Object.assign(new EventEmitter(), { writableEnded: true }) as unknown as Response;
+  const first = execution.loadTestCollection(a, 'col-a', { virtualUsers: 1, iterationsPerVu: 1 }, response());
+  await expect(execution.loadTestCollection(a, 'col-a', {}, response())).rejects.toMatchObject({ status: 429 });
+  finish(sample(1, [1])); await first;
+  run.mockRejectedValueOnce(new Error('fixture failure'));
+  await expect(execution.loadTestCollection(a, 'col-a', {}, response())).rejects.toThrow('fixture failure');
+  run.mockResolvedValueOnce(sample(1, [1]));
+  await expect(execution.loadTestCollection(a, 'col-a', {}, response())).resolves.toMatchObject({ totalRequests: 1 });
+});
+
 describe('completed flows', () => {
   it('rejects foreign runner heartbeat/delete and capture stop without modifying the resource', async () => {
     const { execution, a, b, store } = fixture();

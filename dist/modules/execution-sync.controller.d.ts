@@ -8,7 +8,8 @@ export declare class ExecutionAndSyncController {
     private readonly store;
     private readonly monitors;
     private readonly activeControllers;
-    private readonly webhookEvents;
+    private readonly activeLoadTests;
+    private readonly webhookCaptures;
     private readonly mockLogs;
     private readonly statefulMockStore;
     constructor(store: ControlPlaneStore, monitors: MonitorService);
@@ -300,12 +301,15 @@ export declare class ExecutionAndSyncController {
             timestamp: string;
         }[];
     };
+    registerWebhook(req: AuthedRequest, rawBody: unknown): {
+        token: string;
+        expiresAt: string;
+    };
     captureWebhook(token: string, req: Request): {
         received: boolean;
-        token: string;
         eventId: string;
     };
-    listWebhookEvents(token: string): {
+    listWebhookEvents(req: AuthedRequest, token: string): {
         items: {
             id: string;
             method: string;
@@ -315,12 +319,11 @@ export declare class ExecutionAndSyncController {
             receivedAt: string;
         }[];
     };
-    clearWebhookEvents(token: string): {
+    clearWebhookEvents(req: AuthedRequest, token: string): {
         cleared: boolean;
-        token: string;
     };
-    replayWebhookEvent(token: string, rawBody: unknown): Promise<{
-        statusCode: number;
+    replayWebhookEvent(req: AuthedRequest, token: string, rawBody: unknown): Promise<{
+        statusCode: number | null;
         durationMs: number;
         responseText: string;
     }>;
