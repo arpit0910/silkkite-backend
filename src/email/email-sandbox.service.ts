@@ -1,0 +1,146 @@
+import { Inject, Injectable, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+import { simpleParser } from 'mailparser';
+import type { SMTPServerSession } from 'smtp-server';
+import type { Role } from '../contracts/index.js';
+import { ControlPlaneStore } from '../storage/control-plane-store.js';
+import { SyncGateway } from '../modules/sync.gateway.js';
+import { openSecret, sealSecret } from '../auth/encryption.js';
+
+const scrypt = promisify(scryptCallback);
+export const EMAIL_MAX_MESSAGE_BYTES = Number(process.env.EMAIL_MAX_MESSAGE_BYTES ?? 10 * 1024 * 1024);
+export const EMAIL_MAX_INBOX_BYTES = Number(process.env.EMAIL_MAX_INBOX_BYTES ?? 25 * 1024 * 1024);
+export const EMAIL_RETENTION_DAYS = Number(process.env.EMAIL_RETENTION_DAYS ?? 30);
+export const EMAIL_MAX_MESSAGES_PER_HOUR = Number(process.env.EMAIL_MAX_MESSAGES_PER_HOUR ?? 120);
+export const EMAIL_SMTP_PORT = Number(process.env.EMAIL_SMTP_PORT ?? 2525);
+for (const [key, value, min, max] of [
+  ['EMAIL_MAX_MESSAGE_BYTES', EMAIL_MAX_MESSAGE_BYTES, 1024, 100 * 1024 * 1024],
+  ['EMAIL_MAX_INBOX_BYTES', EMAIL_MAX_INBOX_BYTES, 1024, 1024 * 1024 * 1024],
+  ['EMAIL_RETENTION_DAYS', EMAIL_RETENTION_DAYS, 1, 3650],
+  ['EMAIL_MAX_MESSAGES_PER_HOUR', EMAIL_MAX_MESSAGES_PER_HOUR, 1, 10000],
+  ['EMAIL_SMTP_PORT', EMAIL_SMTP_PORT, 1, 65535],
+] as const) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${key} must be an integer from ${min} to ${max}`);
+}
+
+type Address = { name: string; address: string };
+type AttachmentInput = { id: string; filename: string; contentType: string; content: Buffer; size: number; contentId: string; inline: boolean };
+const addresses = (value: unknown): Address[] => {
+  if (!value || typeof value !== 'object' || !('value' in value) || !Array.isArray((value as { value?: unknown }).value)) return [];
+  return ((value as { value: Array<{ name?: string; address?: string }> }).value).map((item) => ({ name: item.name ?? '', address: item.address ?? '' }));
+};
+const slug = (name: string) => name.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'inbox';
+const json = (value: unknown): string => JSON.stringify(value);
+const fromJson = <T>(value: unknown): T => typeof value === 'string' ? JSON.parse(value) as T : value as T;
+const asBuffer = (value: unknown): Buffer => Buffer.isBuffer(value) ? value : Buffer.from(value as Uint8Array);
+
+@Injectable()
+export class EmailSandboxService implements OnModuleInit, OnModuleDestroy {
+  private cleanupTimer: NodeJS.Timeout | undefined;
+  private readonly domain = process.env.EMAIL_SMTP_DOMAIN ?? 'sandbox.local';
+
+  constructor(
+    @Inject(ControlPlaneStore) private readonly store: ControlPlaneStore,
+    @Inject(SyncGateway) private readonly gateway: SyncGateway,
+  ) {}
+
+  onModuleInit(): void {
+    this.cleanupTimer = setInterval(() => this.cleanupExpired(), 60 * 60 * 1000);
+    this.cleanupTimer.unref();
+    this.cleanupExpired();
+  }
+  onModuleDestroy(): void { if (this.cleanupTimer) clearInterval(this.cleanupTimer); }
+  private cleanupExpired(): void {
+    const cutoff = new Date(Date.now() - EMAIL_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    try { this.store.sqlite.cleanupCapturedEmails(cutoff); } catch (error) { console.error('Email sandbox cleanup failed', error instanceof Error ? error.name : 'unknown'); }
+  }
+
+  smtpSettings(username?: string) {
+    return { host: process.env.EMAIL_SMTP_HOST ?? 'localhost', port: EMAIL_SMTP_PORT, secure: false, requireStartTls: process.env.NODE_ENV === 'production', username };
+  }
+
+  async createInbox(organisationId: string, workspaceId: string, createdBy: string, name: string) {
+    if (!this.store.getWorkspaceForOrg(workspaceId,organisationId)) throw new Error('Workspace not found');
+    const id = randomUUID();
+    const username = `in_${randomBytes(12).toString('hex')}`;
+    const password = randomBytes(24).toString('base64url');
+    const salt = randomBytes(16);
+    const hash = Buffer.from(await scrypt(password, salt, 64) as Buffer).toString('hex');
+    const address = `${slug(name)}-${randomBytes(4).toString('hex')}@${this.domain}`;
+    this.store.sqlite.createEmailInbox({ id, organisationId, workspaceId, createdBy, name, address, username, passwordHash: `${salt.toString('hex')}:${hash}`, passwordCiphertext: sealSecret(password, `email-inbox:${id}`), now: new Date().toISOString() });
+    return { id, name, address, smtp: this.smtpSettings(username), password, storageLimitBytes: EMAIL_MAX_INBOX_BYTES, retentionDays: EMAIL_RETENTION_DAYS };
+  }
+
+  async authenticate(username: string, password: string): Promise<string | null> {
+    const row = this.store.sqlite.findEmailInboxByUsername(username);
+    if (!row) return null;
+    const [saltHex, hashHex] = String(row.password_hash).split(':'); if (!saltHex || !hashHex) return null;
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = Buffer.from(await scrypt(password, Buffer.from(saltHex, 'hex'), expected.length) as Buffer);
+    return actual.length === expected.length && timingSafeEqual(actual, expected) ? String(row.id) : null;
+  }
+
+  listInboxes(organisationId: string, workspaceId: string) {
+    if (!this.store.getWorkspaceForOrg(workspaceId,organisationId)) return null;
+    return this.store.sqlite.listEmailInboxes(organisationId,workspaceId).map((row) => ({ id:row.id,name:row.name,address:row.address,createdAt:row.created_at,messageCount:Number(row.message_count),storageBytes:Number(row.storage_bytes),storageLimitBytes:EMAIL_MAX_INBOX_BYTES }));
+  }
+  settings(organisationId: string, inboxId: string) {
+    const inbox = this.store.sqlite.findEmailInbox(organisationId,inboxId); if (!inbox) return null;
+    return { id:inbox.id,name:inbox.name,address:inbox.address,smtp:this.smtpSettings(String(inbox.username)),password:inbox.password_ciphertext ? openSecret(String(inbox.password_ciphertext), `email-inbox:${inboxId}`) : null,storageBytes:this.store.sqlite.emailInboxUsage(organisationId,inboxId) ?? 0,storageLimitBytes:EMAIL_MAX_INBOX_BYTES,retentionDays:EMAIL_RETENTION_DAYS };
+  }
+  renameInbox(organisationId: string, inboxId: string, name: string) {
+    if (!this.store.sqlite.renameEmailInbox(organisationId,inboxId,name,new Date().toISOString())) return false;
+    this.emitUpdate(organisationId,inboxId); return true;
+  }
+  async rotateCredentials(organisationId: string, inboxId: string) {
+    const username = `in_${randomBytes(12).toString('hex')}`;
+    const password = randomBytes(24).toString('base64url'); const salt = randomBytes(16);
+    const hash = Buffer.from(await scrypt(password,salt,64) as Buffer).toString('hex');
+    if (!this.store.sqlite.rotateEmailInboxCredentials(organisationId,inboxId,username,`${salt.toString('hex')}:${hash}`,sealSecret(password, `email-inbox:${inboxId}`),new Date().toISOString())) return null;
+    this.emitUpdate(organisationId,inboxId);
+    return { smtp:this.smtpSettings(username),password };
+  }
+  deleteInbox(organisationId: string, inboxId: string) { const deleted=this.store.sqlite.deleteEmailInbox(organisationId,inboxId);if(deleted)this.emitUpdate(organisationId,inboxId);return deleted; }
+  inboxRole(organisationId: string, inboxId: string): Role | null {
+    const inbox = this.store.sqlite.findEmailInbox(organisationId,inboxId);
+    if (!inbox) return null;
+    return 'EDITOR';
+  }
+
+  listMessages(organisationId: string, inboxId: string, query: string, limit: number, offset: number) {
+    if (!this.store.sqlite.findEmailInbox(organisationId,inboxId)) return null;
+    const result = this.store.sqlite.listCapturedEmails(organisationId,inboxId,query,limit,offset);
+    return { items:result.rows.map((row) => ({ id:row.id,from:fromJson<Address[]>(row.from_json),to:fromJson<Address[]>(row.to_json),cc:fromJson<Address[]>(row.cc_json),envelopeRecipients:fromJson<string[]>(row.envelope_recipients_json),subject:row.subject,receivedAt:row.received_at })), total:result.total, limit, offset };
+  }
+  getMessage(organisationId: string, inboxId: string, messageId: string) {
+    const result = this.store.sqlite.getCapturedEmail(organisationId,inboxId,messageId); if (!result) return null;
+    const row = result.row;
+    return { id:row.id,from:fromJson<Address[]>(row.from_json),to:fromJson<Address[]>(row.to_json),cc:fromJson<Address[]>(row.cc_json),envelopeRecipients:fromJson<string[]>(row.envelope_recipients_json),subject:row.subject,headers:fromJson<Array<{key:string;line:string}>>(row.headers_json),text:row.text_body,html:row.html_body,messageId:row.message_id,receivedAt:row.received_at,attachments:result.attachments.map((a) => ({id:a.id,filename:a.filename,contentType:a.content_type,sizeBytes:a.size_bytes,contentId:a.content_id,isInline:Boolean(a.is_inline)})) };
+  }
+  attachment(organisationId: string,inboxId: string,messageId: string,attachmentId: string) {
+    const result=this.store.sqlite.getCapturedEmailAttachment(organisationId,inboxId,messageId,attachmentId); if(!result)return null;
+    return {filename:String(result.filename),contentType:String(result.content_type),data:asBuffer(result.content)};
+  }
+  source(organisationId: string,inboxId: string,messageId: string) {
+    const result=this.store.sqlite.getCapturedEmailSource(organisationId,inboxId,messageId); return result ? asBuffer(result.raw_email) : null;
+  }
+  deleteMessage(organisationId:string,inboxId:string,messageId:string) { const deleted=this.store.sqlite.deleteCapturedEmail(organisationId,inboxId,messageId);if(deleted)this.emitUpdate(organisationId,inboxId);return deleted; }
+  clearMessages(organisationId:string,inboxId:string) { const count=this.store.sqlite.clearCapturedEmails(organisationId,inboxId);if(count)this.emitUpdate(organisationId,inboxId);return count; }
+  private emitUpdate(organisationId:string,inboxId:string,messageId?:string) { this.gateway.emitEmailUpdate(organisationId,{inboxId,messageId}); }
+
+  async storeMessage(inboxId: string, raw: Buffer, session: SMTPServerSession): Promise<void> {
+    if (raw.length > EMAIL_MAX_MESSAGE_BYTES) throw Object.assign(new Error('Message exceeds configured size limit'), { responseCode: 552 });
+    const inbox = this.store.sqlite.findEmailInboxById(inboxId);
+    if (!inbox) throw Object.assign(new Error('Inbox not found'), { responseCode: 451 });
+    const organisationId=String(inbox.organisation_id);
+    if (this.store.sqlite.countEmailMessagesSince(inboxId,new Date(Date.now()-60*60*1000).toISOString())>=EMAIL_MAX_MESSAGES_PER_HOUR) throw Object.assign(new Error('Inbox hourly message limit reached'),{responseCode:452});
+    const parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true });
+    const id=randomUUID();
+    const attachments:AttachmentInput[]=parsed.attachments.map((a)=>({id:randomUUID(),filename:a.filename ?? 'attachment',contentType:a.contentType,content:a.content,size:a.size,contentId:a.cid??'',inline:Boolean(a.related)}));
+    const used=this.store.sqlite.emailInboxUsage(organisationId,inboxId) ?? 0;
+    if (used + raw.length + attachments.reduce((sum,item)=>sum+item.size,0) > EMAIL_MAX_INBOX_BYTES) throw Object.assign(new Error('Inbox storage quota exceeded'), { responseCode: 452 });
+    this.store.sqlite.saveCapturedEmail({id,inboxId,from:json(addresses(parsed.from)),to:json(addresses(parsed.to)),cc:json(addresses(parsed.cc)),recipients:json(session.envelope.rcptTo.map((r)=>r.address)),subject:parsed.subject??'',headers:json([...parsed.headerLines].map((h)=>({key:h.key,line:h.line}))),text:parsed.text??'',html:typeof parsed.html==='string'?parsed.html:'',messageId:parsed.messageId??'',raw,receivedAt:new Date().toISOString(),attachments});
+    this.emitUpdate(organisationId,inboxId,id);
+  }
+}

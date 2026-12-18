@@ -102,6 +102,7 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
 
     client.data.authUser = user;
+    await client.join(`org:${user.organisationId}`);
     if (rawToken) { try { const body = JSON.parse(Buffer.from(rawToken.split('.')[1] || '', 'base64url').toString('utf8')) as { exp?: number }; if (typeof body.exp === 'number') client.data.authExpiresAt = body.exp * 1000; } catch { client.disconnect(true); } }
   }
 
@@ -156,6 +157,18 @@ export class SyncGateway implements OnGatewayConnection, OnGatewayDisconnect, On
         else socket.emit(event, payload);
       }
     } catch { /* A failed fanout must not bypass authorization or fail a saved change. */ }
+  }
+
+  async emitEmailUpdate(organisationId: string, payload: { inboxId: string; messageId?: string }): Promise<void> {
+    if (!this.server) return;
+    try {
+      const sockets = await this.server.in(`org:${organisationId}`).fetchSockets();
+      for (const socket of sockets) {
+        const user = socket.data.authUser as AuthSessionUser | undefined;
+        if (!user || user.organisationId !== organisationId || socket.data.authExpiresAt && socket.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(organisationId,user.userId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid) socket.disconnect(true);
+        else socket.emit('email:inbox-update',payload);
+      }
+    } catch { /* Realtime hints are best effort; persisted email queries remain authoritative. */ }
   }
 
   private broadcastPresence(workspaceId: string): void {
