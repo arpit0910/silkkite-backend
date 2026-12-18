@@ -498,6 +498,73 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
     ALTER TABLE requests_next RENAME TO requests;
     CREATE INDEX idx_requests_workspace ON requests(workspace_id, collection_id, sort_order);
   ` },
+  { version: 22, name: '022_email_testing', sql: `
+    CREATE TABLE email_inboxes (
+      id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL, created_by TEXT NOT NULL,
+      name TEXT NOT NULL, address TEXT NOT NULL UNIQUE, username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_email_inboxes_org ON email_inboxes(organisation_id, created_at DESC);
+    CREATE TABLE captured_emails (
+      id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL REFERENCES email_inboxes(id) ON DELETE CASCADE,
+      from_json TEXT NOT NULL, to_json TEXT NOT NULL, cc_json TEXT NOT NULL,
+      envelope_recipients_json TEXT NOT NULL, subject TEXT NOT NULL, headers_json TEXT NOT NULL,
+      text_body TEXT NOT NULL, html_body TEXT NOT NULL, message_id TEXT NOT NULL DEFAULT '',
+      raw_email BLOB NOT NULL, raw_size INTEGER NOT NULL, received_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_captured_emails_inbox ON captured_emails(inbox_id, received_at DESC);
+    CREATE TABLE captured_email_attachments (
+      id TEXT PRIMARY KEY, email_id TEXT NOT NULL REFERENCES captured_emails(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL, content_type TEXT NOT NULL, content BLOB NOT NULL, size_bytes INTEGER NOT NULL
+    );
+    CREATE INDEX idx_email_attachments_email ON captured_email_attachments(email_id);
+  ` },
+  { version: 23, name: '023_email_workspace_ownership', sql: `
+    DROP INDEX IF EXISTS idx_email_inboxes_org;
+    DROP INDEX IF EXISTS idx_captured_emails_inbox;
+    DROP INDEX IF EXISTS idx_email_attachments_email;
+    ALTER TABLE captured_email_attachments RENAME TO captured_email_attachments_old;
+    ALTER TABLE captured_emails RENAME TO captured_emails_old;
+    ALTER TABLE email_inboxes RENAME TO email_inboxes_old;
+    CREATE TABLE email_inboxes_next (
+      id TEXT PRIMARY KEY, organisation_id TEXT NOT NULL,
+      workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      created_by TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL UNIQUE,
+      username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    INSERT INTO email_inboxes_next SELECT i.id,i.organisation_id,
+      COALESCE((SELECT w.id FROM workspaces w WHERE w.organisation_id=i.organisation_id ORDER BY w.created_at LIMIT 1),(SELECT id FROM workspaces ORDER BY created_at LIMIT 1)),
+      i.created_by,i.name,i.address,i.username,i.password_hash,i.created_at,i.updated_at FROM email_inboxes_old i;
+    CREATE TABLE captured_emails_next (
+      id TEXT PRIMARY KEY, inbox_id TEXT NOT NULL REFERENCES email_inboxes_next(id) ON DELETE CASCADE,
+      from_json TEXT NOT NULL,to_json TEXT NOT NULL,cc_json TEXT NOT NULL,envelope_recipients_json TEXT NOT NULL,
+      subject TEXT NOT NULL,headers_json TEXT NOT NULL,text_body TEXT NOT NULL,html_body TEXT NOT NULL,
+      message_id TEXT NOT NULL DEFAULT '',raw_email BLOB NOT NULL,raw_size INTEGER NOT NULL,received_at TEXT NOT NULL
+    );
+    INSERT INTO captured_emails_next SELECT id,inbox_id,from_json,to_json,cc_json,envelope_recipients_json,subject,headers_json,text_body,html_body,message_id,raw_email,raw_size,received_at FROM captured_emails_old;
+    CREATE TABLE captured_email_attachments_next (
+      id TEXT PRIMARY KEY,email_id TEXT NOT NULL REFERENCES captured_emails_next(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL,content_type TEXT NOT NULL,content BLOB NOT NULL,size_bytes INTEGER NOT NULL
+    );
+    INSERT INTO captured_email_attachments_next SELECT id,email_id,filename,content_type,content,size_bytes FROM captured_email_attachments_old;
+    DROP TABLE captured_email_attachments_old;
+    DROP TABLE captured_emails_old;
+    DROP TABLE email_inboxes_old;
+    ALTER TABLE email_inboxes_next RENAME TO email_inboxes;
+    ALTER TABLE captured_emails_next RENAME TO captured_emails;
+    ALTER TABLE captured_email_attachments_next RENAME TO captured_email_attachments;
+    CREATE INDEX idx_email_inboxes_org ON email_inboxes(organisation_id,workspace_id,created_at DESC);
+    CREATE INDEX idx_captured_emails_inbox ON captured_emails(inbox_id,received_at DESC);
+    CREATE INDEX idx_email_attachments_email ON captured_email_attachments(email_id);
+  ` },
+  { version: 24, name: '024_email_inline_attachments', sql: `
+    ALTER TABLE captured_email_attachments ADD COLUMN content_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE captured_email_attachments ADD COLUMN is_inline INTEGER NOT NULL DEFAULT 0;
+  ` },
+  { version: 25, name: '025_encrypted_email_credentials', sql: `
+    ALTER TABLE email_inboxes ADD COLUMN password_ciphertext TEXT;
+  ` },
 
 ];
 
@@ -531,6 +598,94 @@ export class SqliteStorage {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.runMigrations();
+  }
+
+  createEmailInbox(input: { id: string; organisationId: string; workspaceId: string; createdBy: string; name: string; address: string; username: string; passwordHash: string; passwordCiphertext: string; now: string }) {
+    this.db.prepare('INSERT INTO email_inboxes(id,organisation_id,workspace_id,created_by,name,address,username,password_hash,password_ciphertext,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(input.id,input.organisationId,input.workspaceId,input.createdBy,input.name,input.address,input.username,input.passwordHash,input.passwordCiphertext,input.now,input.now);
+  }
+
+  findEmailInboxByUsername(username: string) {
+    return this.db.prepare('SELECT * FROM email_inboxes WHERE username=?').get(username) as Record<string, unknown> | undefined;
+  }
+
+  findEmailInboxById(id: string) {
+    return this.db.prepare('SELECT * FROM email_inboxes WHERE id=?').get(id) as Record<string, unknown> | undefined;
+  }
+
+  findEmailInbox(organisationId: string, id: string) {
+    return this.db.prepare('SELECT * FROM email_inboxes WHERE organisation_id=? AND id=?').get(organisationId,id) as Record<string, unknown> | undefined;
+  }
+
+  listEmailInboxes(organisationId: string, workspaceId: string) {
+    return this.db.prepare(`SELECT i.id,i.name,i.address,i.created_at,
+      (SELECT COUNT(*) FROM captured_emails e WHERE e.inbox_id=i.id) AS message_count,
+      (SELECT COALESCE(SUM(e.raw_size+(SELECT COALESCE(SUM(a.size_bytes),0) FROM captured_email_attachments a WHERE a.email_id=e.id)),0) FROM captured_emails e WHERE e.inbox_id=i.id) AS storage_bytes
+      FROM email_inboxes i WHERE i.organisation_id=? AND i.workspace_id=? ORDER BY i.updated_at DESC`).all(organisationId,workspaceId) as Array<Record<string, unknown>>;
+  }
+
+  renameEmailInbox(organisationId: string, id: string, name: string, now: string): boolean {
+    return this.db.prepare('UPDATE email_inboxes SET name=?,updated_at=? WHERE organisation_id=? AND id=?').run(name,now,organisationId,id).changes > 0;
+  }
+
+  rotateEmailInboxCredentials(organisationId: string, id: string, username: string, passwordHash: string, passwordCiphertext: string, now: string): boolean {
+    return this.db.prepare('UPDATE email_inboxes SET username=?,password_hash=?,password_ciphertext=?,updated_at=? WHERE organisation_id=? AND id=?').run(username,passwordHash,passwordCiphertext,now,organisationId,id).changes > 0;
+  }
+
+  deleteEmailInbox(organisationId: string, id: string): boolean {
+    return this.db.prepare('DELETE FROM email_inboxes WHERE organisation_id=? AND id=?').run(organisationId,id).changes > 0;
+  }
+
+  emailInboxUsage(organisationId: string, inboxId: string): number | null {
+    const row = this.db.prepare('SELECT COALESCE(SUM(e.raw_size+(SELECT COALESCE(SUM(a.size_bytes),0) FROM captured_email_attachments a WHERE a.email_id=e.id)),0) AS used FROM email_inboxes i LEFT JOIN captured_emails e ON e.inbox_id=i.id WHERE i.organisation_id=? AND i.id=?').get(organisationId,inboxId) as { used: number } | undefined;
+    return row ? Number(row.used) : null;
+  }
+
+  countEmailMessagesSince(inboxId: string, since: string): number {
+    return Number((this.db.prepare('SELECT COUNT(*) AS total FROM captured_emails WHERE inbox_id=? AND received_at>=?').get(inboxId,since) as { total: number }).total);
+  }
+
+  saveCapturedEmail(input: { id: string; inboxId: string; from: string; to: string; cc: string; recipients: string; subject: string; headers: string; text: string; html: string; messageId: string; raw: Buffer; receivedAt: string; attachments: Array<{ id: string; filename: string; contentType: string; content: Buffer; size: number; contentId: string; inline: boolean }> }) {
+    this.transaction(() => {
+      this.db.prepare('INSERT INTO captured_emails(id,inbox_id,from_json,to_json,cc_json,envelope_recipients_json,subject,headers_json,text_body,html_body,message_id,raw_email,raw_size,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(input.id,input.inboxId,input.from,input.to,input.cc,input.recipients,input.subject,input.headers,input.text,input.html,input.messageId,input.raw,input.raw.length,input.receivedAt);
+      const insert = this.db.prepare('INSERT INTO captured_email_attachments(id,email_id,filename,content_type,content,size_bytes,content_id,is_inline) VALUES(?,?,?,?,?,?,?,?)');
+      for (const attachment of input.attachments) insert.run(attachment.id,input.id,attachment.filename,attachment.contentType,attachment.content,attachment.size,attachment.contentId,attachment.inline?1:0);
+    });
+  }
+
+  listCapturedEmails(organisationId: string, inboxId: string, query: string, limit: number, offset: number) {
+    const pattern = `%${query.replace(/[%_]/g, '')}%`;
+    const where = `e.inbox_id=? AND i.organisation_id=? AND (?='' OR e.subject LIKE ? OR e.from_json LIKE ? OR e.to_json LIKE ? OR e.cc_json LIKE ? OR e.envelope_recipients_json LIKE ?)`;
+    const params = [inboxId,organisationId,query,pattern,pattern,pattern,pattern,pattern];
+    const total = Number((this.db.prepare(`SELECT COUNT(*) AS n FROM captured_emails e JOIN email_inboxes i ON i.id=e.inbox_id WHERE ${where}`).get(...params) as { n: number }).n);
+    const rows = this.db.prepare(`SELECT e.id,e.from_json,e.to_json,e.cc_json,e.envelope_recipients_json,e.subject,e.received_at FROM captured_emails e JOIN email_inboxes i ON i.id=e.inbox_id WHERE ${where} ORDER BY e.received_at DESC LIMIT ? OFFSET ?`).all(...params,limit,offset) as Array<Record<string, unknown>>;
+    return { total, rows };
+  }
+
+  getCapturedEmail(organisationId: string, inboxId: string, messageId: string) {
+    const row = this.db.prepare('SELECT e.* FROM captured_emails e JOIN email_inboxes i ON i.id=e.inbox_id WHERE i.organisation_id=? AND e.inbox_id=? AND e.id=?').get(organisationId,inboxId,messageId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const attachments = this.db.prepare('SELECT id,filename,content_type,size_bytes,content_id,is_inline FROM captured_email_attachments WHERE email_id=? ORDER BY filename').all(messageId) as Array<Record<string, unknown>>;
+    return { row, attachments };
+  }
+
+  getCapturedEmailSource(organisationId: string, inboxId: string, messageId: string) {
+    return this.db.prepare('SELECT e.raw_email FROM captured_emails e JOIN email_inboxes i ON i.id=e.inbox_id WHERE i.organisation_id=? AND e.inbox_id=? AND e.id=?').get(organisationId,inboxId,messageId) as { raw_email: Uint8Array } | undefined;
+  }
+
+  getCapturedEmailAttachment(organisationId: string, inboxId: string, messageId: string, attachmentId: string) {
+    return this.db.prepare('SELECT a.filename,a.content_type,a.content FROM captured_email_attachments a JOIN captured_emails e ON e.id=a.email_id JOIN email_inboxes i ON i.id=e.inbox_id WHERE i.organisation_id=? AND e.inbox_id=? AND e.id=? AND a.id=?').get(organisationId,inboxId,messageId,attachmentId) as { filename: string; content_type: string; content: Uint8Array } | undefined;
+  }
+
+  deleteCapturedEmail(organisationId: string, inboxId: string, messageId: string): boolean {
+    return this.db.prepare('DELETE FROM captured_emails WHERE id=? AND inbox_id=? AND EXISTS(SELECT 1 FROM email_inboxes WHERE id=? AND organisation_id=?)').run(messageId,inboxId,inboxId,organisationId).changes > 0;
+  }
+
+  clearCapturedEmails(organisationId: string, inboxId: string): number {
+    return Number(this.db.prepare('DELETE FROM captured_emails WHERE inbox_id=? AND EXISTS(SELECT 1 FROM email_inboxes WHERE id=? AND organisation_id=?)').run(inboxId,inboxId,organisationId).changes);
+  }
+
+  cleanupCapturedEmails(before: string): number {
+    return Number(this.db.prepare('DELETE FROM captured_emails WHERE received_at < ?').run(before).changes);
   }
 
   getSidebarPreferences(userId: string) {
@@ -577,11 +732,11 @@ export class SqliteStorage {
     for (const migration of MIGRATIONS) {
       if (applied.has(migration.version)) continue;
       // Rebuilding requests must preserve dependent saved examples without cascading deletes.
-      if (migration.version === 21) this.db.exec('PRAGMA foreign_keys = OFF');
+      if (migration.version === 21 || migration.version === 23) this.db.exec('PRAGMA foreign_keys = OFF');
       this.db.exec('BEGIN;');
       try {
         this.db.exec(migration.sql);
-        if (migration.version === 21 && this.db.prepare('PRAGMA foreign_key_check').all().length) throw new Error('Workspace request migration failed foreign key validation.');
+        if ((migration.version === 21 || migration.version === 23) && this.db.prepare('PRAGMA foreign_key_check').all().length) throw new Error(`Migration ${migration.version} failed foreign key validation.`);
         this.db
           .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
           .run(migration.version, migration.name, new Date().toISOString());
@@ -589,7 +744,7 @@ export class SqliteStorage {
       } catch (err) {
         this.db.exec('ROLLBACK;');
         throw err;
-      } finally { if (migration.version === 21) this.db.exec('PRAGMA foreign_keys = ON'); }
+      } finally { if (migration.version === 21 || migration.version === 23) this.db.exec('PRAGMA foreign_keys = ON'); }
     }
   }
 

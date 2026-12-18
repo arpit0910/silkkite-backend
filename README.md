@@ -92,3 +92,19 @@ Schema migration 16 adds only `catalog_publications` and its organisation index.
 Catalog now includes 14 configurable API workflow starters, search, categories, favorites, team metadata and import provenance. Specs includes configurable governance rules, approved baselines and a downloadable release-review CI workflow. Workspace Settings includes encrypted personal/team runtime secret references; monitors include history, alert policies and private worker execution. Collection reviews and organization audit are durable. AI debugging compares failures with successful-run measurements, and security checks support resource ownership variants and bounded schema-derived negative inputs. Postman import produces a migration report.
 
 See [OPERATIONS.md](OPERATIONS.md#free-professional-workflows-migration-017) for setup, trust boundaries, migration/rollback and external infrastructure requirements. These features have no subscription gate. The downloadable local agent is a portable Node.js package with a checksum; signed native installers are not included.
+
+## Email testing sandbox (Phase 1)
+
+The inbound SMTP listener runs beside the API on `EMAIL_SMTP_PORT` (default `2525`). It accepts only authenticated submissions and stores the original `.eml`, parsed message, and attachments as BLOBs in the application's existing SQLite database. SQLite backups therefore cover email content and attachments together. Inbox data is scoped to its owning workspace and organisation. Messages are retained for 30 days by default (`EMAIL_RETENTION_DAYS`), with a 10 MiB per-message limit and 25 MiB per-inbox storage quota (`EMAIL_MAX_MESSAGE_BYTES`, `EMAIL_MAX_INBOX_BYTES`). It does not deliver mail to external recipients. Production deployments must provide `EMAIL_SMTP_TLS_KEY` and `EMAIL_SMTP_TLS_CERT`; authentication is refused until the client has completed STARTTLS. The SMTP receiver requires a host/firewall that permits the configured TCP port to reach the backend process; HTTP reverse-proxy support alone does not expose SMTP.
+
+Local setup: copy `.env.example` to `.env`, keep the default SQLite settings, then run `corepack pnpm install`, `corepack pnpm build`, and `node --env-file=.env dist/main.js`. No additional database service is required. Start the React app with `corepack pnpm dev` in `../frontend` and sign in (the local dev identity works when `AUTH_MODE` is not `oidc`). Open **Email testing** in the left navigation and create an inbox; its SMTP host, port, username, password, and recipient are available in the inbox settings popup. Passwords are encrypted at rest using `MASTER_KEY_ENCRYPTION_KEY`.
+
+Send one test message from a local Node script in the backend directory:
+
+```js
+import nodemailer from 'nodemailer';
+const tx = nodemailer.createTransport({ host: '127.0.0.1', port: 2525, secure: false, auth: { user: 'INBOX_USERNAME', pass: 'INBOX_PASSWORD' } });
+await tx.sendMail({ from: 'developer@example.test', to: 'GENERATED_INBOX_ADDRESS', subject: 'Sandbox check', text: 'This message stays in the SilkKite sandbox.', html: '<h1>Sandbox check</h1>' });
+```
+
+The dashboard refreshes the selected inbox automatically. Credentials are shown only when the inbox is created; the API returns its username and endpoint later, while the password remains unrecoverable because only its scrypt hash is stored. BCC visibility comes from the SMTP envelope recipient list, independently of the message headers.
