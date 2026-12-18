@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SMTPServerSession } from 'smtp-server';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { ControlPlaneStore } from '../storage/control-plane-store.js';
-import { EmailSandboxService } from './email-sandbox.service.js';
+import { EMAIL_MAX_INBOX_BYTES, EMAIL_MAX_MESSAGE_BYTES, EMAIL_MAX_MESSAGES_PER_HOUR, EmailSandboxService } from './email-sandbox.service.js';
 import type { SyncGateway } from '../modules/sync.gateway.js';
 
 describe('EmailSandboxService', () => {
@@ -50,6 +53,11 @@ describe('EmailSandboxService', () => {
     expect(message.subject).toBe('Encoded welcome');
     expect(message.html).toContain('data:image/png;base64,aGVsbG8=');
     expect(message.attachments[0]).toMatchObject({filename:'logo.png',isInline:true});
+    const stored=store.sqlite.getCapturedEmail('org-default',inbox.id,String(message.id))!;
+    const legacy=vi.spyOn(store.sqlite,'getCapturedEmail').mockReturnValue({...stored,row:{...stored.row,html_body:'<img src="cid:logo%40example.test"><img src="https://remote.example.test/tracker">'}});
+    expect(service.getMessage('org-default',inbox.id,String(message.id))?.html).toContain('data:image/png;base64,aGVsbG8=');
+    // External URLs remain untouched by storage; the isolated reader blocks them.
+    expect(service.getMessage('org-default',inbox.id,String(message.id))?.html).toContain('https://remote.example.test/tracker');legacy.mockRestore();
     expect(service.attachment('org-default',inbox.id,String(message.id),String(message.attachments[0]?.id))?.data.toString()).toBe('hello');
     expect(service.source('org-default',inbox.id,String(message.id))?.equals(raw)).toBe(true);
     expect(service.getMessage('org-other',inbox.id,String(message.id))).toBeNull();
@@ -74,5 +82,31 @@ describe('EmailSandboxService', () => {
     expect(service.deleteInbox('org-default',inbox.id)).toBe(true);
     expect(service.settings('org-default',inbox.id)).toBeNull();
     expect(store.sqlite.listEmailInboxes('org-default','ws-default')).toHaveLength(0);
+  });
+
+  it('keeps messages, original source and credentials across restart and removes expired content', async () => {
+    vi.stubEnv('MASTER_KEY_ENCRYPTION_KEY','email-restart-fixture-only');
+    const dir=mkdtempSync(join(tmpdir(),'silkkite-email-restart-'));
+    const path=join(dir,'email.sqlite');
+    const gateway={emitEmailUpdate:vi.fn()}as unknown as SyncGateway;
+    let id='',password='',username='',messageId='';
+    const raw=Buffer.from('From: app@example.test\r\nTo: qa@example.test\r\nSubject: Restart fixture\r\n\r\nPersist this captured email.');
+    try{
+      const first=new ControlPlaneStore(path);
+      try{const service=new EmailSandboxService(first,gateway);const inbox=await service.createInbox('org-default','ws-default','user-local-owner','Persistent inbox');id=inbox.id;password=inbox.password;username=inbox.smtp.username!;await service.storeMessage(id,raw,{envelope:{rcptTo:[{address:'qa@example.test'}]}}as SMTPServerSession);messageId=String(service.listMessages('org-default',id,'',25,0)!.items[0]!.id);}finally{first.onModuleDestroy();}
+      const reopened=new ControlPlaneStore(path);
+      try{const service=new EmailSandboxService(reopened,gateway);expect(service.listMessages('org-default',id,'Restart',25,0)!.total).toBe(1);expect(service.getMessage('org-default',id,messageId)?.text).toContain('Persist');expect(service.source('org-default',id,messageId)?.equals(raw)).toBe(true);expect(await service.authenticate(username,password)).toBe(id);expect(service.settings('org-default',id)?.password).toBe(password);reopened.sqlite.cleanupCapturedEmails(new Date(Date.now()+60000).toISOString());expect(service.source('org-default',id,messageId)).toBeNull();expect(reopened.sqlite.emailInboxUsage('org-default',id)).toBe(0);}finally{reopened.onModuleDestroy();}
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  });
+
+  it('rejects oversized, rate-limited and full-inbox submissions without storing a message',async()=>{
+    const {store,service}=make();const inbox=await service.createInbox('org-default','ws-default','user-local-owner','Limits');
+    const session={envelope:{rcptTo:[{address:inbox.address}]}}as SMTPServerSession;
+    await expect(service.storeMessage(inbox.id,Buffer.alloc(EMAIL_MAX_MESSAGE_BYTES+1),session)).rejects.toMatchObject({responseCode:552});
+    const rate=vi.spyOn(store.sqlite,'countEmailMessagesSince').mockReturnValue(EMAIL_MAX_MESSAGES_PER_HOUR);
+    await expect(service.storeMessage(inbox.id,Buffer.from('Subject: Limited\r\n\r\nTest'),session)).rejects.toMatchObject({responseCode:452});rate.mockRestore();
+    const quota=vi.spyOn(store.sqlite,'emailInboxUsage').mockReturnValue(EMAIL_MAX_INBOX_BYTES);
+    await expect(service.storeMessage(inbox.id,Buffer.from('Subject: Full\r\n\r\nTest'),session)).rejects.toMatchObject({responseCode:452});quota.mockRestore();
+    expect(service.listMessages('org-default',inbox.id,'',25,0)!.total).toBe(0);
   });
 });

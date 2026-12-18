@@ -9,6 +9,8 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import express from 'express';
 import { AppModule } from './app.module.js';
+import { EmailSandboxService } from './email/email-sandbox.service.js';
+import { startSmtpListener } from './email/smtp-listener.js';
 async function bootstrap() {
     validateProductionSecurityConfig();
     dns.setDefaultResultOrder('ipv4first');
@@ -113,6 +115,10 @@ async function bootstrap() {
     const port = process.env.PORT || 4000;
     await app.listen(port);
     console.log(`Postpecker backend listening on http://localhost:${port}/api/v1`);
+    const smtp = await startSmtpListener(app.get(EmailSandboxService));
+    const closeSmtp = () => smtp.close();
+    process.once('SIGTERM', closeSmtp);
+    process.once('SIGINT', closeSmtp);
 }
 bootstrap().catch((err) => {
     console.error('Failed to start Postpecker backend:', err);

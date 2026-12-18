@@ -14,6 +14,70 @@ export declare class ConflictError extends Error {
 export declare class SqliteStorage {
     private readonly db;
     constructor(dbPath: string);
+    createEmailInbox(input: {
+        id: string;
+        organisationId: string;
+        workspaceId: string;
+        createdBy: string;
+        name: string;
+        address: string;
+        username: string;
+        passwordHash: string;
+        passwordCiphertext: string;
+        now: string;
+    }): void;
+    findEmailInboxByUsername(username: string): Record<string, unknown> | undefined;
+    findEmailInboxById(id: string): Record<string, unknown> | undefined;
+    findEmailInbox(organisationId: string, id: string): Record<string, unknown> | undefined;
+    listEmailInboxes(organisationId: string, workspaceId: string): Array<Record<string, unknown>>;
+    renameEmailInbox(organisationId: string, id: string, name: string, now: string): boolean;
+    rotateEmailInboxCredentials(organisationId: string, id: string, username: string, passwordHash: string, passwordCiphertext: string, now: string): boolean;
+    deleteEmailInbox(organisationId: string, id: string): boolean;
+    emailInboxUsage(organisationId: string, inboxId: string): number | null;
+    countEmailMessagesSince(inboxId: string, since: string): number;
+    saveCapturedEmail(input: {
+        id: string;
+        inboxId: string;
+        from: string;
+        to: string;
+        cc: string;
+        recipients: string;
+        subject: string;
+        headers: string;
+        text: string;
+        html: string;
+        messageId: string;
+        raw: Buffer;
+        receivedAt: string;
+        attachments: Array<{
+            id: string;
+            filename: string;
+            contentType: string;
+            content: Buffer;
+            size: number;
+            contentId: string;
+            inline: boolean;
+        }>;
+    }): void;
+    listCapturedEmails(organisationId: string, inboxId: string, query: string, limit: number, offset: number): {
+        total: number;
+        rows: Record<string, unknown>[];
+    };
+    getCapturedEmail(organisationId: string, inboxId: string, messageId: string): {
+        row: Record<string, unknown>;
+        attachments: Record<string, unknown>[];
+    } | null;
+    getCapturedEmailSource(organisationId: string, inboxId: string, messageId: string): {
+        raw_email: Uint8Array;
+    } | undefined;
+    getCapturedEmailAttachment(organisationId: string, inboxId: string, messageId: string, attachmentId: string): {
+        filename: string;
+        content_type: string;
+        content: Uint8Array;
+    } | undefined;
+    deleteCapturedEmail(organisationId: string, inboxId: string, messageId: string): boolean;
+    clearCapturedEmails(organisationId: string, inboxId: string): number;
+    cleanupCapturedEmails(before: string): number;
     getSidebarPreferences(userId: string): {
         position: "left" | "right";
         theme: "light" | "dark" | "system";

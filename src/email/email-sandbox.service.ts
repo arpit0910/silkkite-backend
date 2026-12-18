@@ -116,7 +116,19 @@ export class EmailSandboxService implements OnModuleInit, OnModuleDestroy {
   getMessage(organisationId: string, inboxId: string, messageId: string) {
     const result = this.store.sqlite.getCapturedEmail(organisationId,inboxId,messageId); if (!result) return null;
     const row = result.row;
-    return { id:row.id,from:fromJson<Address[]>(row.from_json),to:fromJson<Address[]>(row.to_json),cc:fromJson<Address[]>(row.cc_json),envelopeRecipients:fromJson<string[]>(row.envelope_recipients_json),subject:row.subject,headers:fromJson<Array<{key:string;line:string}>>(row.headers_json),text:row.text_body,html:row.html_body,messageId:row.message_id,receivedAt:row.received_at,attachments:result.attachments.map((a) => ({id:a.id,filename:a.filename,contentType:a.content_type,sizeBytes:a.size_bytes,contentId:a.content_id,isInline:Boolean(a.is_inline)})) };
+    // mailparser embeds current CID images on ingestion. Resolve legacy references too,
+    // using only attachment bytes from this already-authorised message; never fetch URLs.
+    const embedded=new Map<string,string>();
+    const html=String(row.html_body).replace(/\bcid:([^\s"'<>)]*)/gi,(reference:string,encodedId:string)=>{
+      let cid:string;try{cid=decodeURIComponent(encodedId);}catch{return reference;}
+      if(embedded.has(cid))return embedded.get(cid)!;
+      const image=result.attachments.find(a=>String(a.content_id).replace(/^<|>$/g,'')===cid&&/^image\/(png|jpeg|gif|webp|avif|svg\+xml)$/i.test(String(a.content_type)));
+      if(!image)return reference;
+      const attachment=this.store.sqlite.getCapturedEmailAttachment(organisationId,inboxId,messageId,String(image.id));
+      if(!attachment)return reference;
+      const data=`data:${String(image.content_type).toLowerCase()};base64,${asBuffer(attachment.content).toString('base64')}`;embedded.set(cid,data);return data;
+    });
+    return { id:row.id,from:fromJson<Address[]>(row.from_json),to:fromJson<Address[]>(row.to_json),cc:fromJson<Address[]>(row.cc_json),envelopeRecipients:fromJson<string[]>(row.envelope_recipients_json),subject:row.subject,headers:fromJson<Array<{key:string;line:string}>>(row.headers_json),text:row.text_body,html,messageId:row.message_id,receivedAt:row.received_at,attachments:result.attachments.map((a) => ({id:a.id,filename:a.filename,contentType:a.content_type,sizeBytes:a.size_bytes,contentId:a.content_id,isInline:Boolean(a.is_inline)})) };
   }
   attachment(organisationId: string,inboxId: string,messageId: string,attachmentId: string) {
     const result=this.store.sqlite.getCapturedEmailAttachment(organisationId,inboxId,messageId,attachmentId); if(!result)return null;

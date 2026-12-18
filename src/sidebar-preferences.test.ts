@@ -92,7 +92,8 @@ it('adds the schema safely, persists across restarts and merges across database 
   old.createUser({ id: 'preserved', email: 'preserved@example.test', displayName: 'Preserved', passwordHash: 'preserved-hash', createdAt: new Date().toISOString() });
   old.close();
   const legacy = new DatabaseSync(path);
-  legacy.exec('DROP TABLE monitor_targets; ALTER TABLE monitors DROP COLUMN version; ALTER TABLE monitors DROP COLUMN notify_email; ALTER TABLE monitor_samples DROP COLUMN reason; ALTER TABLE monitor_samples DROP COLUMN status_code; DROP TABLE user_sidebar_preferences; DELETE FROM schema_migrations WHERE version >= 18'); legacy.close();
+  // Rewind email tables as well as migration records to reconstruct the legacy schema.
+  legacy.exec('DROP TABLE captured_email_attachments; DROP TABLE captured_emails; DROP TABLE email_inboxes; DROP TABLE monitor_targets; ALTER TABLE monitors DROP COLUMN version; ALTER TABLE monitors DROP COLUMN notify_email; ALTER TABLE monitor_samples DROP COLUMN reason; ALTER TABLE monitor_samples DROP COLUMN status_code; DROP TABLE user_sidebar_preferences; DELETE FROM schema_migrations WHERE version >= 18'); legacy.close();
   const first = new SqliteStorage(path), second = new SqliteStorage(path);
   first.patchSidebarPreferences('preserved', { position: 'right', expandedByWorkspace: { ws: { col: false } } });
   second.patchSidebarPreferences('preserved', { expandedByWorkspace: { ws: { folder: true } } });

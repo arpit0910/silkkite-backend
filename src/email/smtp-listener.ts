@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { EmailSandboxService } from './email-sandbox.service.js';
 import { EMAIL_MAX_MESSAGE_BYTES, EMAIL_SMTP_PORT } from './email-sandbox.service.js';
 
-export async function startSmtpListener(emails: EmailSandboxService): Promise<SMTPServer> {
+export async function createSmtpServer(emails: EmailSandboxService): Promise<SMTPServer> {
   const production = process.env.NODE_ENV === 'production';
   const key = process.env.EMAIL_SMTP_TLS_KEY;
   const cert = process.env.EMAIL_SMTP_TLS_CERT;
@@ -47,6 +47,11 @@ export async function startSmtpListener(emails: EmailSandboxService): Promise<SM
       });
     },
   });
+  return server;
+}
+
+export async function startSmtpListener(emails: EmailSandboxService): Promise<SMTPServer> {
+  const server = await createSmtpServer(emails);
   const port = EMAIL_SMTP_PORT;
   const host = process.env.EMAIL_SMTP_BIND_HOST ?? '0.0.0.0';
   await new Promise<void>((resolve, reject) => {

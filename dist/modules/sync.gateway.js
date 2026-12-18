@@ -71,6 +71,7 @@ let SyncGateway = class SyncGateway {
             }
         }
         client.data.authUser = user;
+        await client.join(`org:${user.organisationId}`);
         if (rawToken) {
             try {
                 const body = JSON.parse(Buffer.from(rawToken.split('.')[1] || '', 'base64url').toString('utf8'));
@@ -137,6 +138,21 @@ let SyncGateway = class SyncGateway {
             }
         }
         catch { /* A failed fanout must not bypass authorization or fail a saved change. */ }
+    }
+    async emitEmailUpdate(organisationId, payload) {
+        if (!this.server)
+            return;
+        try {
+            const sockets = await this.server.in(`org:${organisationId}`).fetchSockets();
+            for (const socket of sockets) {
+                const user = socket.data.authUser;
+                if (!user || user.organisationId !== organisationId || socket.data.authExpiresAt && socket.data.authExpiresAt <= Date.now() || !this.store.getMemberRole(organisationId, user.userId) || user.sid && this.store.sqlite.getActiveSession(user.userId)?.sessionId !== user.sid)
+                    socket.disconnect(true);
+                else
+                    socket.emit('email:inbox-update', payload);
+            }
+        }
+        catch { /* Realtime hints are best effort; persisted email queries remain authoritative. */ }
     }
     broadcastPresence(workspaceId) {
         if (!this.server)

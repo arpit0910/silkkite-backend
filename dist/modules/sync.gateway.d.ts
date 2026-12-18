@@ -33,6 +33,10 @@ export declare class SyncGateway implements OnGatewayConnection, OnGatewayDiscon
     }>;
     handleDisconnect(client: AuthedSocket): void;
     private emitWorkspace;
+    emitEmailUpdate(organisationId: string, payload: {
+        inboxId: string;
+        messageId?: string;
+    }): Promise<void>;
     private broadcastPresence;
     handlePresenceFocus(client: AuthedSocket, payload: {
         workspaceId?: string;
