@@ -62,6 +62,35 @@ export async function inspectSseStream(params) {
         const decoder = new TextDecoder();
         let buffer = '';
         let bytes = 0;
+        let skipLeadingLf = false;
+        let lastEventId;
+        let eventType = '';
+        let dataLines = [];
+        const processLine = (line) => {
+            if (line === '') {
+                if (dataLines.length > 0) {
+                    events.push({ id: lastEventId, event: eventType || 'message', data: dataLines.join('\n'), timestamp: new Date().toISOString() });
+                }
+                dataLines = [];
+                eventType = '';
+                return events.length >= maxEvents;
+            }
+            if (line.startsWith(':'))
+                return false;
+            const colon = line.indexOf(':');
+            const field = colon < 0 ? line : line.slice(0, colon);
+            let value = colon < 0 ? '' : line.slice(colon + 1);
+            // SSE removes exactly one ASCII space, preserving payload indentation.
+            if (value.startsWith(' '))
+                value = value.slice(1);
+            if (field === 'data')
+                dataLines.push(value);
+            else if (field === 'event')
+                eventType = value;
+            else if (field === 'id' && !value.includes('\0'))
+                lastEventId = value;
+            return false;
+        };
         while (true) {
             const { value, done } = await reader.read();
             if (done)
@@ -71,25 +100,18 @@ export async function inspectSseStream(params) {
                 await reader.cancel();
                 return { statusCode: res.status, events, truncated: true };
             }
-            buffer += decoder.decode(value, { stream: true });
-            const blocks = buffer.split(/\r?\n\r?\n/);
-            buffer = blocks.pop() ?? '';
-            for (const block of blocks) {
-                if (!block.trim())
-                    continue;
-                let id;
-                let event = 'message';
-                const dataLines = [];
-                for (const line of block.split(/\r?\n/)) {
-                    if (line.startsWith('id:'))
-                        id = line.slice(3).trim();
-                    else if (line.startsWith('event:'))
-                        event = line.slice(6).trim();
-                    else if (line.startsWith('data:'))
-                        dataLines.push(line.slice(5).trimStart());
-                }
-                events.push({ id, event, data: dataLines.join('\n'), timestamp: new Date().toISOString() });
-                if (events.length >= maxEvents) {
+            let text = decoder.decode(value, { stream: true });
+            if (skipLeadingLf && text.length > 0) {
+                if (text.startsWith('\n'))
+                    text = text.slice(1);
+                skipLeadingLf = false;
+            }
+            const lines = (buffer + text).split(/\r\n|\r|\n/);
+            buffer = lines.pop() ?? '';
+            if (text.endsWith('\r'))
+                skipLeadingLf = true;
+            for (const line of lines) {
+                if (processLine(line)) {
                     truncated = true;
                     await reader.cancel();
                     return { statusCode: res.status, events, truncated };

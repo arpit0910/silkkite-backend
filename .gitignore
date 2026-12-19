@@ -14,3 +14,7 @@ coverage
 .postpecker-data/
 test-results/
 playwright-report/
+.playwright-cli/
+# Production output stays tracked; compiled tests are development-only.
+dist/**/*.test.*
+dist/**/*.spec.*

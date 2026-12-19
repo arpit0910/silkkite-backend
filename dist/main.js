@@ -11,6 +11,7 @@ import express from 'express';
 import { AppModule } from './app.module.js';
 import { EmailSandboxService } from './email/email-sandbox.service.js';
 import { startOptionalSmtpListener } from './email/smtp-startup.js';
+import { browserMethodOverride } from './common/browser-method-override.js';
 async function bootstrap() {
     validateProductionSecurityConfig();
     dns.setDefaultResultOrder('ipv4first');
@@ -39,6 +40,7 @@ async function bootstrap() {
         origin: configuredOrigins ?? (process.env.NODE_ENV === 'production' ? ['http://localhost:5173', 'http://127.0.0.1:5173'] : true),
         credentials: true,
     });
+    app.use(browserMethodOverride);
     app.use(express.json({ limit: '50mb' }));
     app.use(express.urlencoded({ extended: true, limit: '50mb' }));
     app.setGlobalPrefix('api/v1');

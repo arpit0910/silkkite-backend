@@ -11,6 +11,7 @@ import { hashPassword } from '../src/auth/password.js';
 import { CollectionSchema, RequestDefinitionSchema, WorkspaceSchema } from '../src/contracts/index.js';
 import { EmailSandboxService } from '../src/email/email-sandbox.service.js';
 import { startSmtpListener } from '../src/email/smtp-listener.js';
+import { browserMethodOverride } from '../src/common/browser-method-override.js';
 import type { SMTPServerSession } from 'smtp-server';
 
 if (process.env.SILKKITE_AUDIT_FIXTURE !== 'true' || process.env.NODE_ENV !== 'test') throw new Error('This disposable fixture requires SILKKITE_AUDIT_FIXTURE=true and NODE_ENV=test.');
@@ -19,8 +20,9 @@ const apiPort = Number(process.env.AUDIT_API_PORT ?? 4100);
 const targetPort = Number(process.env.AUDIT_TARGET_PORT ?? 4101);
 Object.assign(process.env, { SQLITE_DB_PATH: join(dir, 'fixture.sqlite'), BACKUP_ENABLED: 'false', MONITOR_SCHEDULER_ENABLED: 'false', REQUIRE_AUTH: 'true', ALLOW_LOCALHOST_EXECUTION: 'true', MASTER_KEY_ENCRYPTION_KEY: randomBytes(32).toString('base64'), JWT_SIGNING_SECRET: randomBytes(48).toString('base64') });
 const app = await NestFactory.create(AppModule, { logger: false }); app.setGlobalPrefix('api/v1');
+app.use(browserMethodOverride);
 const store = app.get(ControlPlaneStore);
-for (const [name, org, role] of [['owner', 'a', 'OWNER'], ['viewer', 'a', 'VIEWER'], ['tester', 'a', 'TESTER'], ['other', 'b', 'OWNER']] as const) {
+for (const [name, org, role] of [['owner', 'a', 'OWNER'], ['admin', 'a', 'ADMIN'], ['editor', 'a', 'EDITOR'], ['viewer', 'a', 'VIEWER'], ['tester', 'a', 'TESTER'], ['other', 'b', 'OWNER']] as const) {
   const userId = `audit-${name}`, now = new Date().toISOString(), email = `${name}@audit.example.test`;
   store.sqlite.createUser({ id: userId, email, displayName: `Audit ${name}`, passwordHash: hashPassword('AuditFixture9!'), createdAt: now });
   const verification = `fixture-verification-${name}`; store.sqlite.createEmailVerification(userId, verification, new Date(Date.now() + 60_000).toISOString(), now); store.sqlite.verifyEmail(verification, now);
