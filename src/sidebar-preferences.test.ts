@@ -108,11 +108,11 @@ it('syncs appearance per account while preserving the legacy sidebar response an
   const preferences = (user: string, body?: unknown) => fetch(`${base}/me/preferences`, {
     method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${tokens[user]}`, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  const saved = await preferences('bob', { theme: 'dark', density: 'comfortable', responseLayout: 'stacked' });
+  const saved = await preferences('bob', { theme: 'dark', density: 'comfortable', responseLayout: 'right' });
   expect(saved.status).toBe(200);
-  expect(await saved.json()).toMatchObject({ theme: 'dark', density: 'comfortable', responseLayout: 'stacked' });
+  expect(await saved.json()).toMatchObject({ theme: 'dark', density: 'comfortable', responseLayout: 'right' });
   await call('bob', 'POST', { position: 'right' });
-  expect(await (await preferences('bob')).json()).toMatchObject({ theme: 'dark', density: 'comfortable', responseLayout: 'stacked', position: 'right' });
+  expect(await (await preferences('bob')).json()).toMatchObject({ theme: 'dark', density: 'comfortable', responseLayout: 'right', position: 'right' });
   expect(await (await preferences('alice')).json()).toMatchObject(appearanceDefaults);
   expect(await (await call('bob')).json()).toEqual(expect.objectContaining({ position: 'right' }));
   expect(await (await call('bob')).json()).not.toHaveProperty('theme');

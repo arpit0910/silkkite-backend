@@ -15,6 +15,7 @@ export declare const SidebarPreferencesSchema: z.ZodObject<{
     }>>;
     responseLayout: z.ZodDefault<z.ZodEnum<{
         split: "split";
+        right: "right";
         stacked: "stacked";
     }>>;
     expandedByWorkspace: z.ZodDefault<z.ZodRecord<z.ZodString, z.ZodRecord<z.ZodString, z.ZodBoolean>>>;
@@ -35,6 +36,7 @@ export declare const SidebarPreferencesPatchSchema: z.ZodObject<{
     }>>;
     responseLayout: z.ZodOptional<z.ZodEnum<{
         split: "split";
+        right: "right";
         stacked: "stacked";
     }>>;
     expandedByWorkspace: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodRecord<z.ZodString, z.ZodBoolean>>>;

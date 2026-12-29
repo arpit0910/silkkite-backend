@@ -6,14 +6,14 @@ export const SidebarPreferencesSchema = z.object({
     position: z.enum(['left', 'right']).default('left'),
     theme: z.enum(['light', 'dark', 'system']).default('system'),
     density: z.enum(['compact', 'comfortable']).default('compact'),
-    responseLayout: z.enum(['split', 'stacked']).default('split'),
+    responseLayout: z.enum(['split', 'stacked', 'right']).default('split'),
     expandedByWorkspace: workspaces.default({}),
 }).strict();
 export const SidebarPreferencesPatchSchema = z.object({
     position: z.enum(['left', 'right']).optional(),
     theme: z.enum(['light', 'dark', 'system']).optional(),
     density: z.enum(['compact', 'comfortable']).optional(),
-    responseLayout: z.enum(['split', 'stacked']).optional(),
+    responseLayout: z.enum(['split', 'stacked', 'right']).optional(),
     expandedByWorkspace: workspaces.optional(),
 }).strict();
 export function mergeSidebarPreferences(current, patch) {

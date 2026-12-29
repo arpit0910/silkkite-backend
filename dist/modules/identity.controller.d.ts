@@ -139,14 +139,14 @@ export declare class IdentityController {
         position: "left" | "right";
         theme: "light" | "dark" | "system";
         density: "compact" | "comfortable";
-        responseLayout: "split" | "stacked";
+        responseLayout: "split" | "right" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     savePreferences(req: AuthedRequest, rawBody: unknown): {
         position: "left" | "right";
         theme: "light" | "dark" | "system";
         density: "compact" | "comfortable";
-        responseLayout: "split" | "stacked";
+        responseLayout: "split" | "right" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     listOrganisations(req: AuthedRequest): {

@@ -82,14 +82,14 @@ export declare class SqliteStorage {
         position: "left" | "right";
         theme: "light" | "dark" | "system";
         density: "compact" | "comfortable";
-        responseLayout: "split" | "stacked";
+        responseLayout: "split" | "right" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     patchSidebarPreferences(userId: string, patch: SidebarPreferencesPatch): {
         position: "left" | "right";
         theme: "light" | "dark" | "system";
         density: "compact" | "comfortable";
-        responseLayout: "split" | "stacked";
+        responseLayout: "split" | "right" | "stacked";
         expandedByWorkspace: Record<string, Record<string, boolean>>;
     };
     backupTo(path: string): Promise<void>;
